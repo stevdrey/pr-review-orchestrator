@@ -22,26 +22,45 @@ public final class MeteredProviderCalls {
     }
 
     /**
-     * Returns the terminal report, or empty for a replay. A settlement failure carries the
-     * original observation for reconciliation through the budget port.
+     * Returns the terminal report, or empty for a replay of a settled attempt. A replay of an attempt
+     * without a terminal report fails with OUTCOME_UNKNOWN so the caller reconciles it. A settlement
+     * failure carries the original observation for reconciliation through the budget port.
      */
     public Optional<Report> dispatch(Attempt attempt, Supplier<Report> call) {
         Objects.requireNonNull(call);
-        if (!budget.reserveForDispatch(attempt)) return Optional.empty();
+        if (!budget.reserveForDispatch(attempt)) {
+            if (budget.outcome(attempt).filter(Outcome::terminal).isEmpty()) {
+                throw new Failure(Failure.Code.OUTCOME_UNKNOWN);
+            }
+            return Optional.empty();
+        }
 
         Report report;
+        Error fatal = null;
         try {
             report = Objects.requireNonNull(call.get());
         } catch (RuntimeException failure) {
             // Treat the provider effect as uncertain and keep raw provider diagnostics out of the ledger.
-            report = new Report(UUID.randomUUID(), Outcome.UNKNOWN, Reason.ADAPTER_ERROR, new Usage(null, null, null));
+            report = unknown();
+        } catch (Error failure) {
+            // Record the uncertain effect before propagating the fatal error.
+            fatal = failure;
+            report = unknown();
         }
         try {
             budget.reconcile(attempt, report);
         } catch (RuntimeException failure) {
-            throw new SettlementFailure(attempt, report);
+            var code = failure instanceof Failure known ? known.code() : Failure.Code.STORE_UNAVAILABLE;
+            var settlement = new SettlementFailure(attempt, report, code);
+            if (fatal != null) settlement.addSuppressed(fatal);
+            throw settlement;
         }
+        if (fatal != null) throw fatal;
         if (report.outcome() == Outcome.UNKNOWN) throw new Failure(Failure.Code.OUTCOME_UNKNOWN);
         return Optional.of(report);
+    }
+
+    private static Report unknown() {
+        return new Report(UUID.randomUUID(), Outcome.UNKNOWN, Reason.ADAPTER_ERROR, new Usage(null, null, null));
     }
 }

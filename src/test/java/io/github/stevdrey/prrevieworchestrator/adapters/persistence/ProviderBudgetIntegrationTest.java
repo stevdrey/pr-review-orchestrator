@@ -129,8 +129,8 @@ class ProviderBudgetIntegrationTest {
             try {
                 assertTrue(entered.await(10, TimeUnit.SECONDS));
                 assertEquals(25L, total("charged_tokens"));
-                assertTrue(new MeteredProviderCalls(budget())
-                        .dispatch(attempt, () -> fail("Duplicate reached provider")).isEmpty());
+                denies(OUTCOME_UNKNOWN, () -> new MeteredProviderCalls(budget())
+                        .dispatch(attempt, () -> fail("Duplicate reached provider")));
             } finally {
                 release.countDown();
             }
@@ -195,11 +195,25 @@ class ProviderBudgetIntegrationTest {
 
         var crashed = attempt(FIRST, 2, "b", 30, 30);
         assertTrue(budget().reserveForDispatch(crashed));
-        assertTrue(calls.dispatch(crashed, () -> fail("Crashed permit was reissued")).isEmpty());
+        denies(OUTCOME_UNKNOWN, () -> calls.dispatch(crashed, () -> fail("Crashed permit was reissued")));
         denies(GLOBAL_LIMIT, () -> budget().reserveForDispatch(attempt(OTHER_INSTALLATION, 1, "c", 1, 1)));
         jdbc.update("UPDATE installations SET status = 'REVOKED' WHERE installation_id = 101");
         budget().reconcile(crashed, report(Outcome.NOT_SENT, Reason.GUARD_DENIED, null, null, null));
         assertTrue(budget().reserveForDispatch(attempt(OTHER_INSTALLATION, 1, "c", 30, 30)));
+    }
+
+    @Test void adapterErrorIsRecordedAsUnknownBeforeItPropagates() {
+        limits(50, 50, 100, 100, 100);
+        var attempt = attempt(FIRST, 1, "a", 20, 20);
+        var calls = new MeteredProviderCalls(budget());
+        var error = assertThrows(AssertionError.class, () -> calls.dispatch(attempt, () -> {
+            throw new AssertionError("private provider payload");
+        }));
+        assertEquals("private provider payload", error.getMessage());
+        assertEquals("ADAPTER_ERROR", jdbc.queryForObject("SELECT reason FROM provider_usage_reports", String.class));
+        assertEquals("UNKNOWN", jdbc.queryForObject("SELECT outcome FROM provider_usage_attempts", String.class));
+        assertEquals(20L, total("charged_tokens"));
+        assertEquals(20L, total("charged_usd_micros"));
     }
 
     @Test void failedSettlementPreservesTheOriginalReportForRetryWithoutRedispatch() {
@@ -213,6 +227,7 @@ class ProviderBudgetIntegrationTest {
         try {
             failure = assertThrows(SettlementFailure.class, () -> calls.dispatch(attempt, () -> receipt));
             assertEquals(OUTCOME_UNKNOWN, failure.code());
+            assertEquals(STORE_UNAVAILABLE, failure.settlementCode());
             assertNull(failure.getCause());
             assertEquals(attempt, failure.attempt());
             assertEquals(receipt, failure.report());
@@ -222,8 +237,9 @@ class ProviderBudgetIntegrationTest {
             jdbc.execute("ALTER TABLE provider_usage_reports DROP CONSTRAINT test_reject_report");
         }
 
-        assertTrue(calls.dispatch(attempt, () -> fail("Settlement retry reached provider")).isEmpty());
+        denies(OUTCOME_UNKNOWN, () -> calls.dispatch(attempt, () -> fail("Settlement retry reached provider")));
         budget().reconcile(failure.attempt(), failure.report());
+        assertTrue(calls.dispatch(attempt, () -> fail("Settled retry reached provider")).isEmpty());
         budget().reconcile(failure.attempt(), failure.report());
         assertEquals(1, count("provider_usage_reports"));
         assertEquals(receipt.id(), jdbc.queryForObject("SELECT report_id FROM provider_usage_reports", UUID.class));
@@ -256,6 +272,14 @@ class ProviderBudgetIntegrationTest {
         budget().reconcile(attempt, report(Outcome.SUCCEEDED, Reason.COMPLETED, 20L, 10L, 45L));
         assertEquals(30L, total("charged_tokens"));
         assertEquals(45L, total("charged_usd_micros"));
+
+        // A stale partial after settlement is recorded without changing balances; a larger one conflicts.
+        budget().reconcile(attempt, report(Outcome.UNKNOWN, Reason.TIMEOUT, 15L, null, null));
+        denies(REPORT_CONFLICT, () -> budget().reconcile(attempt, report(Outcome.UNKNOWN, Reason.TIMEOUT, 21L, null, null)));
+        assertEquals(4, count("provider_usage_reports"));
+        assertEquals(30L, total("charged_tokens"));
+        assertEquals(45L, total("charged_usd_micros"));
+        assertEquals("SUCCEEDED", jdbc.queryForObject("SELECT outcome FROM provider_usage_attempts", String.class));
     }
 
     @Test void tokenCeilingRejectsOvercommitAndObservedOverageStopsAllFutureAdmissions() {

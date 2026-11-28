@@ -15,6 +15,7 @@ import java.time.LocalDate;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Supplier;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -44,6 +45,8 @@ public final class JdbcProviderBudget implements ProviderBudget {
         Objects.requireNonNull(attempt);
         return transaction(() -> {
             var scope = attempt.attribution().pr().scope();
+            // JdbcInstallationAuthorization holds FOR SHARE locks until this transaction ends, so a
+            // concurrent revocation waits for the admission to commit.
             authorization.requireAuthorized(scope);
             Policy policy = lockPolicy();
             var existing = load(attempt.invocationId(), attempt.ordinal());
@@ -81,7 +84,14 @@ public final class JdbcProviderBudget implements ProviderBudget {
                 if (!previous.equals(report)) throw new Failure(REPORT_CONFLICT);
                 return null;
             }
-            if (stored.outcome() != null && stored.outcome().terminal()) throw new Failure(REPORT_CONFLICT);
+            if (stored.outcome() != null && stored.outcome().terminal()) {
+                // A stale partial snapshot may arrive after settlement. Record it without changing balances.
+                if (report.outcome() != Outcome.UNKNOWN || !covers(stored.usage(), report.usage())) {
+                    throw new Failure(REPORT_CONFLICT);
+                }
+                insertReport(attempt, report, false);
+                return null;
+            }
 
             var usage = cumulativeUsage(stored.usage(), report);
             boolean exceedsBound = usage.knownTokens() > attempt.maxTokens()
@@ -95,13 +105,7 @@ public final class JdbcProviderBudget implements ProviderBudget {
                 throw new Failure(REPORT_CONFLICT);
             }
 
-            jdbc.update("""
-                    INSERT INTO provider_usage_reports (invocation_id, ordinal, report_id, outcome, reason,
-                        input_tokens, output_tokens, usd_micros, exceeds_bound)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """, attempt.invocationId(), attempt.ordinal(), report.id(), report.outcome().name(),
-                    report.reason().name(), report.usage().inputTokens(), report.usage().outputTokens(),
-                    report.usage().usdMicros(), exceedsBound);
+            insertReport(attempt, report, exceedsBound);
             jdbc.update("""
                     UPDATE provider_usage_attempts
                     SET outcome = ?, input_tokens = ?, output_tokens = ?, usd_micros = ?,
@@ -111,6 +115,35 @@ public final class JdbcProviderBudget implements ProviderBudget {
                     chargedTokens, chargedUsdMicros, attempt.invocationId(), attempt.ordinal());
             return null;
         });
+    }
+
+    @Override public Optional<Outcome> outcome(Attempt attempt) {
+        Objects.requireNonNull(attempt);
+        return transaction(() -> {
+            var stored = load(attempt.invocationId(), attempt.ordinal());
+            requireSameAttempt(attempt, stored);
+            return Optional.ofNullable(stored.outcome());
+        });
+    }
+
+    private void insertReport(Attempt attempt, Report report, boolean exceedsBound) {
+        jdbc.update("""
+                INSERT INTO provider_usage_reports (invocation_id, ordinal, report_id, outcome, reason,
+                    input_tokens, output_tokens, usd_micros, exceeds_bound)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, attempt.invocationId(), attempt.ordinal(), report.id(), report.outcome().name(),
+                report.reason().name(), report.usage().inputTokens(), report.usage().outputTokens(),
+                report.usage().usdMicros(), exceedsBound);
+    }
+
+    private static boolean covers(Usage stored, Usage reported) {
+        return covers(stored.inputTokens(), reported.inputTokens())
+                && covers(stored.outputTokens(), reported.outputTokens())
+                && covers(stored.usdMicros(), reported.usdMicros());
+    }
+
+    private static boolean covers(Long stored, Long reported) {
+        return reported == null || (stored != null && reported <= stored);
     }
 
     private <T> T transaction(Supplier<T> operation) {

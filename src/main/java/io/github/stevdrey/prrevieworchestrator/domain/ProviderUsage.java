@@ -107,14 +107,18 @@ public final class ProviderUsage {
     public static final class SettlementFailure extends Failure {
         private final Attempt attempt;
         private final Report report;
+        private final Code settlementCode;
 
-        public SettlementFailure(Attempt attempt, Report report) {
+        /** settlementCode is the ledger failure; retry only STORE_UNAVAILABLE. */
+        public SettlementFailure(Attempt attempt, Report report, Code settlementCode) {
             super(Code.OUTCOME_UNKNOWN);
             this.attempt = Objects.requireNonNull(attempt);
             this.report = Objects.requireNonNull(report);
+            this.settlementCode = Objects.requireNonNull(settlementCode);
         }
 
         public Attempt attempt() { return attempt; }
         public Report report() { return report; }
+        public Code settlementCode() { return settlementCode; }
     }
 }
