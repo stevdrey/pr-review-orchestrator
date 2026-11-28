@@ -1,0 +1,254 @@
+package io.github.stevdrey.prrevieworchestrator.adapters.persistence;
+
+import io.github.stevdrey.prrevieworchestrator.application.RepositoryAuthorization;
+import io.github.stevdrey.prrevieworchestrator.domain.AuthorizationDenied;
+import io.github.stevdrey.prrevieworchestrator.domain.AuthorizationUnavailable;
+import io.github.stevdrey.prrevieworchestrator.domain.ProviderUsage.*;
+import io.github.stevdrey.prrevieworchestrator.domain.PullRequestId;
+import io.github.stevdrey.prrevieworchestrator.domain.RepositoryScope;
+import io.github.stevdrey.prrevieworchestrator.ports.ProviderBudget;
+import java.math.BigDecimal;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.time.Duration;
+import java.time.LocalDate;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
+import java.util.Objects;
+import java.util.UUID;
+import java.util.function.Supplier;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.TransactionTemplate;
+
+import static io.github.stevdrey.prrevieworchestrator.domain.ProviderUsage.Failure.Code.*;
+
+/** Serializes accounting changes in short transactions. No provider I/O holds the accounting lock. */
+public final class JdbcProviderBudget implements ProviderBudget {
+    private final JdbcTemplate jdbc;
+    private final RepositoryAuthorization authorization;
+    private final TransactionTemplate transactions;
+
+    public JdbcProviderBudget(JdbcTemplate jdbc, PlatformTransactionManager manager, RepositoryAuthorization authorization) {
+        this.jdbc = Objects.requireNonNull(jdbc);
+        this.authorization = Objects.requireNonNull(authorization);
+        PostgresDeadlines.requireTransactionTimeout(jdbc, "provider budget");
+        transactions = new TransactionTemplate(manager);
+        transactions.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        transactions.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
+        transactions.setTimeout(5);
+    }
+
+    @Override public boolean reserveForDispatch(Attempt attempt) {
+        Objects.requireNonNull(attempt);
+        return transaction(() -> {
+            var scope = attempt.attribution().pr().scope();
+            authorization.requireAuthorized(scope);
+            Policy policy = lockPolicy();
+            var existing = load(attempt.invocationId(), attempt.ordinal());
+            if (existing != null) {
+                requireSameAttempt(attempt, existing);
+                return false;
+            }
+            if (attempt.ordinal() > 1) requireRetryablePredecessor(attempt);
+            boolean held = Boolean.TRUE.equals(jdbc.queryForObject("""
+                    SELECT EXISTS (
+                        SELECT 1 FROM provider_usage_reports WHERE exceeds_bound AND report_sequence > ?
+                    )
+                    """, Boolean.class, policy.clearedThroughReport()));
+            if (held) throw new Failure(ACCOUNTING_HOLD);
+
+            // Select the database time after acquiring the lock, including when waiting across midnight.
+            var now = jdbc.queryForObject("SELECT clock_timestamp()", OffsetDateTime.class);
+            var day = now.withOffsetSameInstant(ZoneOffset.UTC).toLocalDate();
+            requireCapacity(attempt, day, policy);
+            insertAttempt(attempt, now, day);
+            return true;
+        });
+    }
+
+    @Override public void reconcile(Attempt attempt, Report report) {
+        Objects.requireNonNull(attempt);
+        Objects.requireNonNull(report);
+        transaction(() -> {
+            // Allow reconciliation even after repository access is revoked. This changes accounting only.
+            lockPolicy();
+            var stored = load(attempt.invocationId(), attempt.ordinal());
+            requireSameAttempt(attempt, stored);
+            var previous = findReport(attempt, report.id());
+            if (previous != null) {
+                if (!previous.equals(report)) throw new Failure(REPORT_CONFLICT);
+                return null;
+            }
+            if (stored.outcome() != null && stored.outcome().terminal()) throw new Failure(REPORT_CONFLICT);
+
+            var usage = cumulativeUsage(stored.usage(), report.usage());
+            boolean exceedsBound = usage.knownTokens() > attempt.maxTokens()
+                    || usage.knownUsdMicros() > attempt.maxUsdMicros();
+            long chargedTokens = usage.knownTokens();
+            long chargedUsdMicros = usage.knownUsdMicros();
+            if (report.outcome() == Outcome.UNKNOWN) {
+                chargedTokens = Math.max(chargedTokens, attempt.maxTokens());
+                chargedUsdMicros = Math.max(chargedUsdMicros, attempt.maxUsdMicros());
+            } else if (report.outcome() == Outcome.NOT_SENT && (chargedTokens != 0 || chargedUsdMicros != 0)) {
+                throw new Failure(REPORT_CONFLICT);
+            }
+
+            jdbc.update("""
+                    INSERT INTO provider_usage_reports (invocation_id, ordinal, report_id, outcome, reason,
+                        input_tokens, output_tokens, usd_micros, exceeds_bound)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """, attempt.invocationId(), attempt.ordinal(), report.id(), report.outcome().name(),
+                    report.reason().name(), report.usage().inputTokens(), report.usage().outputTokens(),
+                    report.usage().usdMicros(), exceedsBound);
+            jdbc.update("""
+                    UPDATE provider_usage_attempts
+                    SET outcome = ?, input_tokens = ?, output_tokens = ?, usd_micros = ?,
+                        charged_tokens = ?, charged_usd_micros = ?
+                    WHERE invocation_id = ? AND ordinal = ?
+                    """, report.outcome().name(), usage.inputTokens(), usage.outputTokens(), usage.usdMicros(),
+                    chargedTokens, chargedUsdMicros, attempt.invocationId(), attempt.ordinal());
+            return null;
+        });
+    }
+
+    private <T> T transaction(Supplier<T> operation) {
+        try {
+            return transactions.execute(status -> {
+                PostgresDeadlines.apply(jdbc, Duration.ofSeconds(5));
+                return operation.get();
+            });
+        } catch (Failure | AuthorizationDenied | AuthorizationUnavailable known) {
+            throw known;
+        } catch (RuntimeException failure) {
+            throw new Failure(STORE_UNAVAILABLE);
+        }
+    }
+
+    private Policy lockPolicy() {
+        return jdbc.queryForObject("""
+                SELECT * FROM provider_budget_policy WHERE singleton FOR UPDATE
+                """, (rs, row) -> new Policy(rs.getLong("cleared_through_report"),
+                limit(rs, "global"), limit(rs, "installation"), limit(rs, "repository"), limit(rs, "pr")));
+    }
+
+    private Limit limit(ResultSet rs, String scope) throws SQLException {
+        return new Limit(rs.getLong(scope + "_tokens"), rs.getLong(scope + "_usd_micros"));
+    }
+
+    private void requireCapacity(Attempt attempt, LocalDate day, Policy policy) {
+        var pr = attempt.attribution().pr();
+        var used = jdbc.queryForObject("""
+                SELECT
+                    COALESCE(sum(charged_tokens), 0) AS global_tokens,
+                    COALESCE(sum(charged_usd_micros), 0) AS global_usd_micros,
+                    COALESCE(sum(charged_tokens) FILTER (WHERE in_installation), 0) AS installation_tokens,
+                    COALESCE(sum(charged_usd_micros) FILTER (WHERE in_installation), 0) AS installation_usd_micros,
+                    COALESCE(sum(charged_tokens) FILTER (WHERE in_repository), 0) AS repository_tokens,
+                    COALESCE(sum(charged_usd_micros) FILTER (WHERE in_repository), 0) AS repository_usd_micros,
+                    COALESCE(sum(charged_tokens) FILTER (WHERE in_pr), 0) AS pr_tokens,
+                    COALESCE(sum(charged_usd_micros) FILTER (WHERE in_pr), 0) AS pr_usd_micros
+                FROM (
+                    SELECT charged_tokens, charged_usd_micros, installation_id = ? AS in_installation,
+                        repository_id = ? AS in_repository, repository_id = ? AND pr_number = ? AS in_pr
+                    FROM provider_usage_attempts WHERE budget_day = ?
+                ) AS attempts
+                """, (rs, row) -> new Totals(totals(rs, "global"), totals(rs, "installation"),
+                totals(rs, "repository"), totals(rs, "pr")), pr.scope().installationId(),
+                pr.scope().repositoryId(), pr.scope().repositoryId(), pr.number(), day);
+        requireCapacity(attempt, used.global(), policy.global(), GLOBAL_LIMIT);
+        requireCapacity(attempt, used.installation(), policy.installation(), INSTALLATION_LIMIT);
+        requireCapacity(attempt, used.repository(), policy.repository(), REPOSITORY_LIMIT);
+        requireCapacity(attempt, used.pr(), policy.pr(), PR_LIMIT);
+    }
+
+    private Amount totals(ResultSet rs, String scope) throws SQLException {
+        // PostgreSQL sum(bigint) returns numeric. Oversized totals must still deny new spend.
+        return new Amount(rs.getBigDecimal(scope + "_tokens"), rs.getBigDecimal(scope + "_usd_micros"));
+    }
+
+    private void requireCapacity(Attempt attempt, Amount used, Limit limit, Failure.Code code) {
+        if (used.tokens().compareTo(BigDecimal.valueOf(limit.tokens() - attempt.maxTokens())) > 0
+                || used.usdMicros().compareTo(BigDecimal.valueOf(limit.usdMicros() - attempt.maxUsdMicros())) > 0) {
+            throw new Failure(code);
+        }
+    }
+
+    private void insertAttempt(Attempt attempt, OffsetDateTime now, LocalDate day) {
+        var attribution = attempt.attribution();
+        var pr = attribution.pr();
+        jdbc.update("""
+                INSERT INTO provider_usage_attempts (invocation_id, ordinal, installation_id, repository_id,
+                    pr_number, head_sha, provider, model, billing_account, pricing_effective_date, admitted_at,
+                    budget_day, max_tokens, max_usd_micros, charged_tokens, charged_usd_micros)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, attempt.invocationId(), attempt.ordinal(), pr.scope().installationId(), pr.scope().repositoryId(),
+                pr.number(), attribution.headSha(), attribution.provider(), attribution.model(), attribution.billingAccount(),
+                attribution.pricingEffectiveDate(), now, day, attempt.maxTokens(), attempt.maxUsdMicros(),
+                attempt.maxTokens(), attempt.maxUsdMicros());
+    }
+
+    private StoredAttempt load(UUID id, int ordinal) {
+        return jdbc.query("""
+                SELECT * FROM provider_usage_attempts WHERE invocation_id = ? AND ordinal = ?
+                """, (rs, row) -> {
+                    var scope = new RepositoryScope(rs.getLong("installation_id"), rs.getLong("repository_id"));
+                    var pr = new PullRequestId(scope, rs.getInt("pr_number"));
+                    var attribution = new Attribution(pr, rs.getString("head_sha"), rs.getString("provider"),
+                            rs.getString("model"), rs.getString("billing_account"),
+                            rs.getObject("pricing_effective_date", LocalDate.class));
+                    var attempt = new Attempt(id, ordinal, attribution, rs.getLong("max_tokens"), rs.getLong("max_usd_micros"));
+                    var outcome = rs.getString("outcome");
+                    return new StoredAttempt(attempt, outcome == null ? null : Outcome.valueOf(outcome), usage(rs));
+                }, id, ordinal).stream().findFirst().orElse(null);
+    }
+
+    private Report findReport(Attempt attempt, UUID id) {
+        return jdbc.query("""
+                SELECT outcome, reason, input_tokens, output_tokens, usd_micros FROM provider_usage_reports
+                WHERE invocation_id = ? AND ordinal = ? AND report_id = ?
+                """, (rs, row) -> new Report(id, Outcome.valueOf(rs.getString("outcome")),
+                Reason.valueOf(rs.getString("reason")), usage(rs)),
+                attempt.invocationId(), attempt.ordinal(), id).stream().findFirst().orElse(null);
+    }
+
+    private Usage usage(ResultSet rs) throws SQLException {
+        return new Usage(rs.getObject("input_tokens", Long.class), rs.getObject("output_tokens", Long.class),
+                rs.getObject("usd_micros", Long.class));
+    }
+
+    private void requireRetryablePredecessor(Attempt attempt) {
+        var prior = load(attempt.invocationId(), attempt.ordinal() - 1);
+        if (prior == null || !prior.attempt().attribution().equals(attempt.attribution())
+                || prior.outcome() == null || !prior.outcome().retryable()) {
+            throw new Failure(ATTEMPT_CONFLICT);
+        }
+    }
+
+    private void requireSameAttempt(Attempt attempt, StoredAttempt stored) {
+        if (stored == null || !stored.attempt().equals(attempt)) throw new Failure(ATTEMPT_CONFLICT);
+    }
+
+    private Usage cumulativeUsage(Usage previous, Usage reported) {
+        try {
+            return new Usage(cumulative(previous.inputTokens(), reported.inputTokens()),
+                    cumulative(previous.outputTokens(), reported.outputTokens()),
+                    cumulative(previous.usdMicros(), reported.usdMicros()));
+        } catch (IllegalArgumentException invalid) {
+            throw new Failure(REPORT_CONFLICT);
+        }
+    }
+
+    private Long cumulative(Long previous, Long reported) {
+        if (reported == null) return previous;
+        if (previous != null && reported < previous) throw new Failure(REPORT_CONFLICT);
+        return reported;
+    }
+
+    private record Limit(long tokens, long usdMicros) {}
+    private record Policy(long clearedThroughReport, Limit global, Limit installation, Limit repository, Limit pr) {}
+    private record Amount(BigDecimal tokens, BigDecimal usdMicros) {}
+    private record Totals(Amount global, Amount installation, Amount repository, Amount pr) {}
+    private record StoredAttempt(Attempt attempt, Outcome outcome, Usage usage) {}
+}

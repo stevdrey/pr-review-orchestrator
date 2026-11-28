@@ -1,0 +1,282 @@
+package io.github.stevdrey.prrevieworchestrator.adapters.persistence;
+
+import io.github.stevdrey.prrevieworchestrator.application.MeteredProviderCalls;
+import io.github.stevdrey.prrevieworchestrator.application.RepositoryAuthorization;
+import io.github.stevdrey.prrevieworchestrator.domain.AuthorizationDenied;
+import io.github.stevdrey.prrevieworchestrator.domain.ProviderUsage.*;
+import io.github.stevdrey.prrevieworchestrator.domain.PullRequestId;
+import io.github.stevdrey.prrevieworchestrator.domain.RepositoryScope;
+import java.time.LocalDate;
+import java.util.ArrayList;
+import java.util.Objects;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.flywaydb.core.Flyway;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.springframework.transaction.support.TransactionTemplate;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
+import org.testcontainers.postgresql.PostgreSQLContainer;
+import org.testcontainers.utility.DockerImageName;
+
+import static io.github.stevdrey.prrevieworchestrator.domain.ProviderUsage.Failure.Code.*;
+import static org.junit.jupiter.api.Assertions.*;
+
+@Testcontainers
+class ProviderBudgetIntegrationTest {
+    private static final RepositoryScope FIRST = new RepositoryScope(101, 1001);
+    private static final RepositoryScope OTHER_REPO = new RepositoryScope(101, 1002);
+    private static final RepositoryScope OTHER_INSTALLATION = new RepositoryScope(202, 2002);
+    private static final RepositoryScope REINSTALLED = new RepositoryScope(202, 1001);
+    private static final String SHA = "a".repeat(40);
+
+    @Container static final PostgreSQLContainer POSTGRES = new PostgreSQLContainer(DockerImageName.parse(
+            Objects.requireNonNull(System.getProperty("test.postgres.image"))).asCompatibleSubstituteFor("postgres"));
+
+    private JdbcTemplate jdbc;
+    private DataSourceTransactionManager manager;
+
+    @BeforeEach void setup() {
+        var source = new DriverManagerDataSource(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
+        Flyway.configure().dataSource(source).load().migrate();
+        jdbc = new JdbcTemplate(source);
+        manager = new DataSourceTransactionManager(source);
+        jdbc.execute("TRUNCATE installations CASCADE");
+        jdbc.update("""
+                INSERT INTO installations (installation_id, account_id) VALUES (101, 1), (202, 2)
+                """);
+        jdbc.update("""
+                INSERT INTO installation_repositories (installation_id, repository_id, enabled)
+                VALUES (101, 1001, true), (101, 1002, true), (202, 2002, true), (202, 1001, true)
+                """);
+        jdbc.update("DELETE FROM provider_budget_policy");
+        jdbc.update("INSERT INTO provider_budget_policy DEFAULT VALUES");
+    }
+
+    @Test void startsDisabledAndChecksRepositoryAuthorizationBeforeAdmission() {
+        var attempt = attempt(FIRST, 1, "model-a", 1, 1);
+        var calls = new MeteredProviderCalls(budget());
+        denies(GLOBAL_LIMIT, () -> calls.dispatch(attempt, () -> fail("Denied call reached provider")));
+        limits(100, 100, 100, 100, 100);
+        jdbc.update("UPDATE installation_repositories SET enabled = false WHERE installation_id = 101 AND repository_id = 1001");
+        assertThrows(AuthorizationDenied.class, () -> calls.dispatch(attempt, () -> fail("Revoked call reached provider")));
+        assertEquals(0, count("provider_usage_attempts"));
+    }
+
+    @Test void globalRaceSharesATokenAndMoneyCapAcrossProvidersAndInstallations() throws Exception {
+        limits(30, 70, 100, 100, 100);
+        var start = new CountDownLatch(1);
+        var effects = new AtomicInteger();
+        var work = new ArrayList<Future<Boolean>>();
+        try (var workers = Executors.newFixedThreadPool(10)) {
+            for (int index = 0; index < 10; index++) {
+                var scope = index % 2 == 0 ? FIRST : OTHER_INSTALLATION;
+                var attempt = attempt(scope, index + 1, "model-" + index, 10, 35);
+                work.add(workers.submit(() -> {
+                    var calls = new MeteredProviderCalls(budget());
+                    start.await();
+                    try {
+                        return calls.dispatch(attempt, () -> {
+                            effects.incrementAndGet();
+                            return report(Outcome.SUCCEEDED, Reason.COMPLETED, 4L, 6L, 35L);
+                        }).isPresent();
+                    } catch (Failure failure) {
+                        assertEquals(GLOBAL_LIMIT, failure.code());
+                        return false;
+                    }
+                }));
+            }
+            int admitted = 0;
+            start.countDown();
+            for (var future : work) if (future.get(15, TimeUnit.SECONDS)) admitted++;
+            assertEquals(2, admitted);
+        }
+        assertEquals(2, effects.get());
+        assertEquals(2, count("provider_usage_attempts"));
+        assertEquals(70L, total("charged_usd_micros"));
+        assertEquals(20L, total("charged_tokens"));
+    }
+
+    @Test void concurrentDuplicateAndRollbackOfCallerTransactionCannotRedrive() throws Exception {
+        limits(100, 100, 100, 100, 100);
+        var attempt = attempt(FIRST, 1, "model-a", 25, 25);
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        try (var workers = Executors.newSingleThreadExecutor()) {
+            var first = workers.submit(() -> new TransactionTemplate(manager).execute(status -> {
+                var result = new MeteredProviderCalls(budget()).dispatch(attempt, () -> {
+                    entered.countDown();
+                    try {
+                        assertTrue(release.await(10, TimeUnit.SECONDS));
+                    } catch (InterruptedException failure) {
+                        Thread.currentThread().interrupt();
+                        throw new AssertionError(failure);
+                    }
+                    return report(Outcome.SUCCEEDED, Reason.COMPLETED, 2L, 3L, 6L);
+                });
+                status.setRollbackOnly();
+                return result.isPresent();
+            }));
+            try {
+                assertTrue(entered.await(10, TimeUnit.SECONDS));
+                assertEquals(25L, total("charged_tokens"));
+                assertTrue(new MeteredProviderCalls(budget())
+                        .dispatch(attempt, () -> fail("Duplicate reached provider")).isEmpty());
+            } finally {
+                release.countDown();
+            }
+            assertTrue(first.get(15, TimeUnit.SECONDS));
+        }
+        assertEquals(5L, total("charged_tokens"));
+        assertEquals(1, count("provider_usage_attempts"));
+        assertEquals(1, count("provider_usage_reports"));
+    }
+
+    @Test void chargesScopeQuotasIndependentlyAcrossModelsAndReinstallations() {
+        limits(100, 100, 30, 20, 10);
+        var budget = budget();
+        assertTrue(budget.reserveForDispatch(attempt(FIRST, 1, "a", 10, 10)));
+        denies(PR_LIMIT, () -> budget.reserveForDispatch(attempt(REINSTALLED, 1, "b", 1, 1)));
+        assertTrue(budget.reserveForDispatch(attempt(FIRST, 2, "b", 10, 10)));
+        denies(REPOSITORY_LIMIT, () -> budget.reserveForDispatch(attempt(REINSTALLED, 3, "b", 1, 1)));
+        assertTrue(budget.reserveForDispatch(attempt(OTHER_REPO, 1, "b", 10, 10)));
+        denies(INSTALLATION_LIMIT, () -> budget.reserveForDispatch(attempt(OTHER_REPO, 2, "b", 1, 1)));
+        assertTrue(budget.reserveForDispatch(attempt(OTHER_INSTALLATION, 1, "b", 10, 10)));
+        assertEquals(40L, total("charged_tokens"));
+    }
+
+    @Test void partialUsageHoldsBothDimensionsAndOnlyVerifiedTerminalFailurePermitsRetry() {
+        limits(100, 100, 100, 100, 100);
+        var attempt = attempt(FIRST, 1, "model-a", 90, 90);
+        var retry = retry(attempt);
+        var calls = new MeteredProviderCalls(budget());
+        var partial = report(Outcome.UNKNOWN, Reason.TIMEOUT, 15L, null, null);
+        denies(OUTCOME_UNKNOWN, () -> calls.dispatch(attempt, () -> partial));
+        budget().reconcile(attempt, partial);
+        assertEquals(90L, total("charged_tokens"));
+        assertEquals(90L, total("charged_usd_micros"));
+        denies(ATTEMPT_CONFLICT, () -> budget().reserveForDispatch(retry));
+        denies(REPORT_CONFLICT, () -> budget().reconcile(attempt,
+                new Report(partial.id(), partial.outcome(), partial.reason(), new Usage(16L, null, null))));
+        denies(REPORT_CONFLICT, () -> budget().reconcile(attempt, report(Outcome.NOT_SENT, Reason.GUARD_DENIED, null, null, null)));
+        denies(REPORT_CONFLICT, () -> budget().reconcile(attempt, report(Outcome.FAILED, Reason.TIMEOUT, 14L, 1L, 10L)));
+
+        var failed = report(Outcome.FAILED, Reason.TIMEOUT, 15L, 5L, 10L);
+        budget().reconcile(attempt, failed);
+        budget().reconcile(attempt, failed);
+        assertEquals(20L, total("charged_tokens"));
+        assertEquals(10L, total("charged_usd_micros"));
+        assertTrue(calls.dispatch(retry, () -> report(Outcome.SUCCEEDED, Reason.COMPLETED, 10L, 25L, 30L)).isPresent());
+        assertTrue(calls.dispatch(retry, () -> fail("Settled retry reached provider")).isEmpty());
+        assertEquals(55L, total("charged_tokens"));
+        assertEquals(40L, total("charged_usd_micros"));
+        assertEquals(3, count("provider_usage_reports"));
+    }
+
+    @Test void unhandledAdapterErrorIsRedactedAndCrashBeforeReportKeepsTheHold() {
+        limits(50, 50, 100, 100, 100);
+        var timeout = attempt(FIRST, 1, "a", 20, 20);
+        var calls = new MeteredProviderCalls(budget());
+        var error = denies(OUTCOME_UNKNOWN, () -> calls.dispatch(timeout, () -> {
+            throw new IllegalStateException("private provider payload");
+        }));
+        assertEquals("OUTCOME_UNKNOWN", error.getMessage());
+        assertNull(error.getCause());
+        assertEquals("ADAPTER_ERROR", jdbc.queryForObject("SELECT reason FROM provider_usage_reports", String.class));
+
+        var crashed = attempt(FIRST, 2, "b", 30, 30);
+        assertTrue(budget().reserveForDispatch(crashed));
+        assertTrue(calls.dispatch(crashed, () -> fail("Crashed permit was reissued")).isEmpty());
+        denies(GLOBAL_LIMIT, () -> budget().reserveForDispatch(attempt(OTHER_INSTALLATION, 1, "c", 1, 1)));
+        jdbc.update("UPDATE installations SET status = 'REVOKED' WHERE installation_id = 101");
+        budget().reconcile(crashed, report(Outcome.NOT_SENT, Reason.GUARD_DENIED, null, null, null));
+        assertTrue(budget().reserveForDispatch(attempt(OTHER_INSTALLATION, 1, "c", 30, 30)));
+    }
+
+    @Test void tokenCeilingRejectsOvercommitAndObservedOverageStopsAllFutureAdmissions() {
+        limits(50, 100, 100, 100, 100);
+        var attempt = attempt(FIRST, 1, "model-a", 40, 1);
+        assertTrue(budget().reserveForDispatch(attempt));
+        denies(GLOBAL_LIMIT, () -> budget().reserveForDispatch(attempt(OTHER_INSTALLATION, 1, "b", 11, 1)));
+        budget().reconcile(attempt, report(Outcome.UNKNOWN, Reason.USAGE_UNAVAILABLE, 41L, null, null));
+        assertEquals(41L, total("charged_tokens"));
+        denies(ACCOUNTING_HOLD, () -> budget().reserveForDispatch(attempt(OTHER_INSTALLATION, 1, "b", 1, 1)));
+        budget().reconcile(attempt, report(Outcome.SUCCEEDED, Reason.COMPLETED, 41L, 10L, 2L));
+        assertEquals(51L, total("charged_tokens"));
+        assertEquals(2L, total("charged_usd_micros"));
+        assertEquals(2, jdbc.queryForObject("SELECT count(*) FROM provider_usage_reports WHERE exceeds_bound", Integer.class));
+    }
+
+    @Test void lateReconciliationStaysInAdmissionDayAndKeysDoNotResetAtMidnight() {
+        limits(10, 10, 100, 100, 100);
+        var prior = attempt(FIRST, 1, "a", 10, 10);
+        assertTrue(budget().reserveForDispatch(prior));
+        // Represent a permit admitted yesterday without waiting for the wall clock to roll over.
+        jdbc.update("""
+                UPDATE provider_usage_attempts
+                SET budget_day = budget_day - 1, admitted_at = admitted_at - interval '24 hours'
+                WHERE invocation_id = ?
+                """, prior.invocationId());
+        assertTrue(budget().reserveForDispatch(attempt(FIRST, 1, "b", 10, 10)));
+        assertFalse(budget().reserveForDispatch(prior));
+        var rebound = new Attempt(prior.invocationId(), prior.ordinal(), prior.attribution(), 9, 10);
+        denies(ATTEMPT_CONFLICT, () -> budget().reserveForDispatch(rebound));
+        budget().reconcile(prior, report(Outcome.FAILED, Reason.PROVIDER_ERROR, 3L, 2L, 6L));
+        assertEquals(10L, jdbc.queryForObject("""
+                SELECT charged_usd_micros FROM provider_usage_attempts
+                WHERE budget_day = (clock_timestamp() AT TIME ZONE 'UTC')::date
+                """, Long.class));
+        assertEquals(16L, total("charged_usd_micros"));
+    }
+
+    private JdbcProviderBudget budget() {
+        var authorization = new RepositoryAuthorization(Set.of(FIRST, OTHER_REPO, OTHER_INSTALLATION, REINSTALLED),
+                new JdbcInstallationAuthorization(jdbc));
+        return new JdbcProviderBudget(jdbc, manager, authorization);
+    }
+
+    private Attempt attempt(RepositoryScope scope, int pr, String model, long tokens, long cost) {
+        var attribution = new Attribution(new PullRequestId(scope, pr), SHA, scope.equals(FIRST) ? "one" : "two",
+                model, "billing-account", LocalDate.of(2026, 11, 1));
+        return new Attempt(UUID.randomUUID(), 1, attribution, tokens, cost);
+    }
+
+    private Attempt retry(Attempt attempt) {
+        return new Attempt(attempt.invocationId(), attempt.ordinal() + 1, attempt.attribution(), 70, 70);
+    }
+
+    private Report report(Outcome outcome, Reason reason, Long input, Long output, Long cost) {
+        return new Report(UUID.randomUUID(), outcome, reason, new Usage(input, output, cost));
+    }
+
+    private void limits(long globalTokens, long globalCost, long installation, long repository, long pr) {
+        jdbc.update("""
+                UPDATE provider_budget_policy SET global_tokens = ?, global_usd_micros = ?,
+                    installation_tokens = ?, installation_usd_micros = ?, repository_tokens = ?,
+                    repository_usd_micros = ?, pr_tokens = ?, pr_usd_micros = ?
+                """, globalTokens, globalCost, installation, installation, repository, repository, pr, pr);
+    }
+
+    private int count(String table) {
+        return jdbc.queryForObject("SELECT count(*) FROM " + table, Integer.class);
+    }
+
+    private long total(String column) {
+        return jdbc.queryForObject("SELECT sum(" + column + ") FROM provider_usage_attempts", Long.class);
+    }
+
+    private Failure denies(Failure.Code code, Runnable action) {
+        var failure = assertThrows(Failure.class, action::run);
+        assertEquals(code, failure.code());
+        return failure;
+    }
+}

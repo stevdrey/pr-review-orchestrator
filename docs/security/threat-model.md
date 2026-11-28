@@ -24,7 +24,7 @@
 | Prompt injection from PR comments or CI output | Treat as untrusted data; agents cannot override deterministic policies |
 | Side-effect replay / self-triggered review loop | Command idempotency, outbox, originating bot filter, SHA check, attempt cap |
 | Stale clean verdict | Bind result to reviewed SHA and revalidate against current head |
-| Excessive spend or infinite cycles | Per-PR, per-installation and global hard quotas; fail closed on missing usage |
+| Excessive spend or infinite cycles | [Hard quotas](../development/provider-usage-budget.md) for metered calls across PRs, repositories, installations and the database; retain the reservation on missing usage |
 | Malicious PR execution | Isolated ephemeral workers, network/credential restrictions, no host secrets |
 | Exfiltration via provider | Explicit data minimization, approved providers, retention control, audit |
 | Unauthorized merge / approvals | No auto-merge, explicit human authority and protected branch rules |
