@@ -53,10 +53,29 @@ V21 leaves policy references empty on pre-upgrade work. A historical receipt or 
 
 The local PostgreSQL suites cover concurrent operator edits, unauthorized roles and actors, immutable policy references, replay, quiet hours, denied sends, queue pause/resume and policy propagation through the planned Codex flow. GitHub/Codex integration tests use local fixtures. Live Codex entitlement and accounting, native MCP review dispatch and approval for additional providers remain unsupported by this feature. General usage-ledger and budget enforcement work is tracked in [issue #28](https://github.com/stevdrey/pr-review-orchestrator/issues/28).
 
-On 2026-11-27, `./gradlew --offline clean build` passed all 419 tests with zero failures or skips on JDK 27 and disposable PostgreSQL. The operator command test used a dedicated database login with the documented grants. `git diff --check` passed.
+### Latest implementation verification
 
-The [PR #79 follow-up](https://github.com/stevdrey/pr-review-orchestrator/pull/79#discussion_r4725562728) reproduced the extra send on `b613e52`. The regression verifies that raising the cap from one to two allows the newer request to send while the older command settles as `CANCELLED / POLICY_DENIED` under its pinned cap. The durable dispatcher suite and `./gradlew --offline clean build` passed. The full suite ran 420 tests with zero failures or skips.
+On 2026-11-28, the implementation at `8cc38a897a40b6ebb25e14f244b34615f4f818c6` passed `./gradlew --offline clean build` with **443 tests**, zero failures, errors, or skips on JDK 27 and disposable PostgreSQL. Java CI and both CodeQL analyses passed for that same SHA. [Implementation commit](https://github.com/stevdrey/pr-review-orchestrator/commit/8cc38a897a40b6ebb25e14f244b34615f4f818c6) · [Java CI](https://github.com/stevdrey/pr-review-orchestrator/actions/runs/46119302854) · [CodeQL](https://github.com/stevdrey/pr-review-orchestrator/actions/runs/46119300048)
 
-The [native dispatch follow-up](https://github.com/stevdrey/pr-review-orchestrator/pull/79#discussion_r4725631638) reproduced an extra Codex send on `b18a993` after generic dispatch occupied the remaining slot under the pinned cap. The sandbox regressions verify denial before creating a new reservation and `NOT_SENT` when retrying an existing reservation. The focused regressions and `./gradlew --offline clean build` passed. The full suite ran 422 tests with zero failures or skips.
+The focused Gradle run on the same SHA passed **14 tests** with zero failures, errors, or skips. It covers rejection of a native request within generic dispatch before any reservation or POST, planning after a tentative slot frees or a repository cap rises, a PR stop after deployment-cap exhaustion, and quiet-hours deferral. Fixed-instant cases cover both occurrences of a repeated hour, a spring-forward gap, overnight intervals, and finding the next release when the current window has already ended.
 
-The operator-access follow-up on PR #79 reproduced invalid SQL writes and an unscoped operator read on `346b2d7`. PostgreSQL regressions now verify rejection before appending an immutable version, scoped reads and writes with function-only grants, and loss of access on grant revocation. The focused tests and `./gradlew --offline clean build` passed on JDK 27 and disposable PostgreSQL. The full suite ran 424 tests with zero failures or skips.
+```sh
+./gradlew --offline test \
+  --tests '*RepositoryReviewPolicyTest' \
+  --tests '*FeedbackLoopSandboxIntegrationTest.genericWorkerRejectsANestedNativeAdapterBeforeReserving' \
+  --tests '*FeedbackLoopSandboxIntegrationTest.plannerCapacityDenialAllowsLaterEligibleWorkWithoutAPrStop' \
+  --tests '*FeedbackLoopSandboxIntegrationTest.currentCiAndDispositionsMustPassBeforeBudgetCanPermitAnIntent' \
+  --tests '*DurableDispatchIntegrationTest.quietHoursDeferAQueuedCommandUntilTheWindowEnds' \
+  --tests '*RepositoryPolicyIntegrationTest.quietHoursDeferNativeRequestsInsteadOfDenyingThem'
+```
+
+### Historical verification
+
+| Implementation commit | Full suite | Coverage added |
+| --- | --- | --- |
+| `b613e52` | 419 passed | Initial policy, including the operator CLI with a dedicated database login. |
+| `b18a993` | 420 passed | A higher live cap cannot authorize a generic send that exceeds its pinned cap. [Review thread](https://github.com/stevdrey/pr-review-orchestrator/pull/79#discussion_r4725562728) |
+| `346b2d7` | 422 passed | Native reservation and retry checks include slots occupied by generic commands. [Review thread](https://github.com/stevdrey/pr-review-orchestrator/pull/79#discussion_r4725631638) |
+| `fac0e10` | 424 passed | Reject invalid policy writes. Enforce scoped operator reads, writes, and revocations in PostgreSQL. |
+| `ee2b1f0` | 432 passed, as reported in the PR | Park and defer review work under repository policy. [Implementation report](https://github.com/stevdrey/pr-review-orchestrator/pull/79#issuecomment-7235195756) |
+| `3b447d3` | 1 failure across 442 tests | The full run found an overnight end-boundary regression. The `8cc38a8` follow-up restored next-window lookup and added a DST-overlap case. |
