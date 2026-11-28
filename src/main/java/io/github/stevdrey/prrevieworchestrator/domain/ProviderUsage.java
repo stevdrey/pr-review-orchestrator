@@ -87,7 +87,7 @@ public final class ProviderUsage {
         }
     }
 
-    public static final class Failure extends RuntimeException {
+    public static sealed class Failure extends RuntimeException permits SettlementFailure {
         public enum Code {
             GLOBAL_LIMIT, INSTALLATION_LIMIT, REPOSITORY_LIMIT, PR_LIMIT, ACCOUNTING_HOLD,
             ATTEMPT_CONFLICT, REPORT_CONFLICT, OUTCOME_UNKNOWN, STORE_UNAVAILABLE
@@ -101,5 +101,20 @@ public final class ProviderUsage {
         }
 
         public Code code() { return code; }
+    }
+
+    /** Preserves the sanitized observation so the caller can retry accounting without a provider call. */
+    public static final class SettlementFailure extends Failure {
+        private final Attempt attempt;
+        private final Report report;
+
+        public SettlementFailure(Attempt attempt, Report report) {
+            super(Code.OUTCOME_UNKNOWN);
+            this.attempt = Objects.requireNonNull(attempt);
+            this.report = Objects.requireNonNull(report);
+        }
+
+        public Attempt attempt() { return attempt; }
+        public Report report() { return report; }
     }
 }

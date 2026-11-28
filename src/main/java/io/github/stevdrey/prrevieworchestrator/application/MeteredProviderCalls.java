@@ -5,6 +5,7 @@ import io.github.stevdrey.prrevieworchestrator.domain.ProviderUsage.Failure;
 import io.github.stevdrey.prrevieworchestrator.domain.ProviderUsage.Outcome;
 import io.github.stevdrey.prrevieworchestrator.domain.ProviderUsage.Reason;
 import io.github.stevdrey.prrevieworchestrator.domain.ProviderUsage.Report;
+import io.github.stevdrey.prrevieworchestrator.domain.ProviderUsage.SettlementFailure;
 import io.github.stevdrey.prrevieworchestrator.domain.ProviderUsage.Usage;
 import io.github.stevdrey.prrevieworchestrator.ports.ProviderBudget;
 import java.util.Objects;
@@ -20,7 +21,10 @@ public final class MeteredProviderCalls {
         this.budget = Objects.requireNonNull(budget);
     }
 
-    /** Returns the terminal report, or empty for a replay. An uncertain result requires reconciliation. */
+    /**
+     * Returns the terminal report, or empty for a replay. A settlement failure carries the
+     * original observation for reconciliation through the budget port.
+     */
     public Optional<Report> dispatch(Attempt attempt, Supplier<Report> call) {
         Objects.requireNonNull(call);
         if (!budget.reserveForDispatch(attempt)) return Optional.empty();
@@ -29,20 +33,13 @@ public final class MeteredProviderCalls {
         try {
             report = Objects.requireNonNull(call.get());
         } catch (RuntimeException failure) {
-            // Redact provider exceptions. If the observation cannot commit, the original hold survives.
-            try {
-                budget.reconcile(attempt, new Report(UUID.randomUUID(), Outcome.UNKNOWN, Reason.ADAPTER_ERROR,
-                        new Usage(null, null, null)));
-            } catch (RuntimeException ignored) {
-                // No further action can safely release the hold.
-            }
-            throw new Failure(Failure.Code.OUTCOME_UNKNOWN);
+            // Treat the provider effect as uncertain and keep raw provider diagnostics out of the ledger.
+            report = new Report(UUID.randomUUID(), Outcome.UNKNOWN, Reason.ADAPTER_ERROR, new Usage(null, null, null));
         }
         try {
             budget.reconcile(attempt, report);
         } catch (RuntimeException failure) {
-            // A provider effect may have happened even if recording its report failed.
-            throw new Failure(Failure.Code.OUTCOME_UNKNOWN);
+            throw new SettlementFailure(attempt, report);
         }
         if (report.outcome() == Outcome.UNKNOWN) throw new Failure(Failure.Code.OUTCOME_UNKNOWN);
         return Optional.of(report);

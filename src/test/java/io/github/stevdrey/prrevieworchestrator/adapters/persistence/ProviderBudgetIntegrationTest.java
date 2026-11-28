@@ -202,6 +202,62 @@ class ProviderBudgetIntegrationTest {
         assertTrue(budget().reserveForDispatch(attempt(OTHER_INSTALLATION, 1, "c", 30, 30)));
     }
 
+    @Test void failedSettlementPreservesTheOriginalReportForRetryWithoutRedispatch() {
+        limits(100, 100, 100, 100, 100);
+        var attempt = attempt(FIRST, 1, "model-a", 40, 20);
+        var receipt = report(Outcome.SUCCEEDED, Reason.COMPLETED, 15L, 10L, 25L);
+        var calls = new MeteredProviderCalls(budget());
+
+        SettlementFailure failure;
+        jdbc.execute("ALTER TABLE provider_usage_reports ADD CONSTRAINT test_reject_report CHECK (false)");
+        try {
+            failure = assertThrows(SettlementFailure.class, () -> calls.dispatch(attempt, () -> receipt));
+            assertEquals(OUTCOME_UNKNOWN, failure.code());
+            assertNull(failure.getCause());
+            assertEquals(attempt, failure.attempt());
+            assertEquals(receipt, failure.report());
+            assertEquals(0, count("provider_usage_reports"));
+            assertEquals(20L, total("charged_usd_micros"));
+        } finally {
+            jdbc.execute("ALTER TABLE provider_usage_reports DROP CONSTRAINT test_reject_report");
+        }
+
+        assertTrue(calls.dispatch(attempt, () -> fail("Settlement retry reached provider")).isEmpty());
+        budget().reconcile(failure.attempt(), failure.report());
+        budget().reconcile(failure.attempt(), failure.report());
+        assertEquals(1, count("provider_usage_reports"));
+        assertEquals(receipt.id(), jdbc.queryForObject("SELECT report_id FROM provider_usage_reports", UUID.class));
+        assertEquals(25L, total("charged_usd_micros"));
+        denies(ACCOUNTING_HOLD, () -> budget().reserveForDispatch(attempt(OTHER_INSTALLATION, 1, "model-b", 1, 1)));
+    }
+
+    @Test void outOfOrderPartialReportRecordsOverageWithoutLoweringKnownTokens() {
+        limits(100, 100, 100, 100, 100);
+        var attempt = attempt(FIRST, 1, "model-a", 40, 40);
+        assertTrue(budget().reserveForDispatch(attempt));
+        var newer = report(Outcome.UNKNOWN, Reason.USAGE_UNAVAILABLE, 20L, null, null);
+        var older = report(Outcome.UNKNOWN, Reason.USAGE_UNAVAILABLE, 15L, null, 45L);
+
+        budget().reconcile(attempt, newer);
+        budget().reconcile(attempt, older);
+        budget().reconcile(attempt, older);
+
+        assertEquals(2, count("provider_usage_reports"));
+        assertEquals(15L, jdbc.queryForObject("""
+                SELECT input_tokens FROM provider_usage_reports WHERE report_id = ? AND exceeds_bound
+                """, Long.class, older.id()));
+        assertEquals(20L, jdbc.queryForObject("SELECT input_tokens FROM provider_usage_attempts", Long.class));
+        assertEquals(40L, total("charged_tokens"));
+        assertEquals(45L, total("charged_usd_micros"));
+        denies(ACCOUNTING_HOLD, () -> budget().reserveForDispatch(attempt(OTHER_INSTALLATION, 1, "model-b", 1, 1)));
+
+        denies(REPORT_CONFLICT, () -> budget().reconcile(attempt,
+                report(Outcome.SUCCEEDED, Reason.COMPLETED, 15L, 10L, 45L)));
+        budget().reconcile(attempt, report(Outcome.SUCCEEDED, Reason.COMPLETED, 20L, 10L, 45L));
+        assertEquals(30L, total("charged_tokens"));
+        assertEquals(45L, total("charged_usd_micros"));
+    }
+
     @Test void tokenCeilingRejectsOvercommitAndObservedOverageStopsAllFutureAdmissions() {
         limits(50, 100, 100, 100, 100);
         var attempt = attempt(FIRST, 1, "model-a", 40, 1);

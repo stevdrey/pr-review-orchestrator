@@ -83,7 +83,7 @@ public final class JdbcProviderBudget implements ProviderBudget {
             }
             if (stored.outcome() != null && stored.outcome().terminal()) throw new Failure(REPORT_CONFLICT);
 
-            var usage = cumulativeUsage(stored.usage(), report.usage());
+            var usage = cumulativeUsage(stored.usage(), report);
             boolean exceedsBound = usage.knownTokens() > attempt.maxTokens()
                     || usage.knownUsdMicros() > attempt.maxUsdMicros();
             long chargedTokens = usage.knownTokens();
@@ -230,19 +230,25 @@ public final class JdbcProviderBudget implements ProviderBudget {
         if (stored == null || !stored.attempt().equals(attempt)) throw new Failure(ATTEMPT_CONFLICT);
     }
 
-    private Usage cumulativeUsage(Usage previous, Usage reported) {
+    private Usage cumulativeUsage(Usage previous, Report report) {
+        var reported = report.usage();
+        boolean partial = report.outcome() == Outcome.UNKNOWN;
         try {
-            return new Usage(cumulative(previous.inputTokens(), reported.inputTokens()),
-                    cumulative(previous.outputTokens(), reported.outputTokens()),
-                    cumulative(previous.usdMicros(), reported.usdMicros()));
+            return new Usage(cumulative(previous.inputTokens(), reported.inputTokens(), partial),
+                    cumulative(previous.outputTokens(), reported.outputTokens(), partial),
+                    cumulative(previous.usdMicros(), reported.usdMicros(), partial));
         } catch (IllegalArgumentException invalid) {
             throw new Failure(REPORT_CONFLICT);
         }
     }
 
-    private Long cumulative(Long previous, Long reported) {
+    private Long cumulative(Long previous, Long reported, boolean partial) {
         if (reported == null) return previous;
-        if (previous != null && reported < previous) throw new Failure(REPORT_CONFLICT);
+        if (previous != null && reported < previous) {
+            // Partial snapshots can arrive out of order and still report new facts in another dimension.
+            if (partial) return previous;
+            throw new Failure(REPORT_CONFLICT);
+        }
         return reported;
     }
 
