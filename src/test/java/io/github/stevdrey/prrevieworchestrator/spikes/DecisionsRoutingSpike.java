@@ -70,7 +70,7 @@ public final class DecisionsRoutingSpike {
     record Fixture(String id, Kind kind, String text, Route expected, boolean explicitFinding) {
         Fixture {
             if (id == null || !id.matches("[a-z][0-9]{2}") || kind == null || text == null || text.length() > 500
-                    || !kind.routes.contains(expected) || explicitFinding && (kind != Kind.COMMENT || text.isBlank())) {
+                    || expected == null || !kind.routes.contains(expected) || explicitFinding && (kind != Kind.COMMENT || text.isBlank())) {
                 throw new IllegalArgumentException("Invalid synthetic fixture");
             }
         }
@@ -87,6 +87,11 @@ public final class DecisionsRoutingSpike {
 
     record Captures(Map<String, Capture> cases, BigDecimal observedBilledUsd) {
         Captures {
+            // Immutable maps reject containsKey(null), so scan entries instead.
+            if (cases == null || cases.entrySet().stream()
+                    .anyMatch(entry -> entry.getKey() == null || entry.getValue() == null)) {
+                throw new IllegalArgumentException("Invalid capture metadata");
+            }
             cases = Map.copyOf(cases);
             if (observedBilledUsd != null && observedBilledUsd.signum() < 0) {
                 throw new IllegalArgumentException("Invalid observed billing amount");
@@ -217,7 +222,8 @@ public final class DecisionsRoutingSpike {
                             throw new IllegalArgumentException("Capture does not match the exported request");
                         }
                         providerLatency.add(capture.elapsedMs());
-                        if (capture.response() != null && MODEL.equals(capture.response().path("model").asString())) {
+                        // Count billed usage for any model; advisory() still requires MODEL to accept a route.
+                        if (capture.response() != null && capture.response().isObject()) {
                             var usage = capture.response().path("usage");
                             var input = usage.path("input_tokens");
                             var output = usage.path("output_tokens");

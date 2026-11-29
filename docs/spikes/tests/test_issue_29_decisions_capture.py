@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from issue_29_decisions_capture import (
-    MODEL, TOKENS_PER_CALL, USD_PER_CALL, capture, encode, post, read_key, safe_response,
+    MODEL, TOKENS_PER_CALL, DispatchStarted, USD_PER_CALL, capture, encode, post, read_key, safe_response,
 )
 
 
@@ -80,6 +80,33 @@ class DecisionsCaptureTest(unittest.TestCase):
                 "Content-Type": "application/json", "Authorization": "Bearer fixture-key",
             })
             connection.getresponse.return_value.read.assert_not_called()
+
+    def test_unexpected_model_keeps_usage_and_stops(self):
+        with patch("issue_29_decisions_capture.http.client.HTTPSConnection") as client:
+            reply = client.return_value.getresponse.return_value
+            reply.status = 200
+            reply.read.return_value = json.dumps({
+                "model": "gpt-6-luna-2026-11-01", "usage": {"input_tokens": 92, "output_tokens": 0},
+            }).encode()
+            reply.getheader.return_value = ""
+            captured, failure = post(b"{}", "fixture-key")
+        self.assertEqual("unexpected_model", failure)
+        self.assertEqual("gpt-6-luna-2026-11-01", captured["model"])
+        self.assertEqual({"input_tokens": 92, "output_tokens": 0}, captured["usage"])
+
+    def test_send_exception_is_recorded_as_failed_attempt(self):
+        summary = self.run_capture(Mock(side_effect=RecursionError()))
+        self.assertEqual("send_error", summary["stop"])
+        captures = json.loads((self.directory / "captures.json").read_text())
+        self.assertEqual("send_error", captures["cases"]["c01"]["failure"])
+        self.assertTrue((self.directory / "outcome.json").exists())
+
+    def test_evidence_write_failure_reports_that_dispatch_started(self):
+        send = Mock(return_value=(self.response, None))
+        with patch("issue_29_decisions_capture.save", side_effect=[None, None, OSError("disk full")]):
+            with self.assertRaises(DispatchStarted):
+                self.run_capture(send)
+        send.assert_called_once()
 
     def test_response_keeps_only_expected_fields_and_preserves_ambiguity(self):
         decision = {

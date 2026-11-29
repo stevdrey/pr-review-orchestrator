@@ -84,6 +84,28 @@ class DecisionsRoutingSpikeTest {
     }
 
     @Test
+    void countsUsageForUnexpectedModelWithoutAcceptingItsRoute() throws Exception {
+        var fixtures = spike.fixtures().stream().filter(fixture -> fixture.id().equals("c14")).toList();
+        String digest = spike.requests(fixtures).get(0).path("requestSha256").asString();
+        var capture = new Capture(digest, BigDecimal.ONE, json.readTree(response("INFORMATIONAL", "0.99")
+                .replace("gpt-6-luna", "gpt-6-luna-2026-11-01")), "unexpected_model");
+        var report = spike.report(fixtures, new Captures(Map.of("c14", capture), null));
+        assertEquals(1, report.at("/assisted/COMMENT/actualByExpected/NEEDS_HUMAN/NEEDS_HUMAN").intValue());
+        assertEquals(1, report.at("/provider/usageReports").intValue());
+        assertEquals(92, report.at("/provider/reportedInputTokens").longValue());
+    }
+
+    @Test
+    void rejectsMissingFixtureLabelsAndCaseMapsWithValidationErrors() {
+        assertThrows(IllegalArgumentException.class,
+                () -> new DecisionsRoutingSpike.Fixture("c99", COMMENT, "text", null, false));
+        assertThrows(IllegalArgumentException.class, () -> new Captures(null, null));
+        var nullCase = new java.util.HashMap<String, Capture>();
+        nullCase.put("c02", null);
+        assertThrows(IllegalArgumentException.class, () -> new Captures(nullCase, null));
+    }
+
+    @Test
     void refusesUnknownChoicesWrongQuestionsAndUncertainAnswers() {
         var valid = response("INFORMATIONAL", "0.8");
         assertEquals(INFORMATIONAL, spike.advisory(COMMENT, json.readTree(valid)));

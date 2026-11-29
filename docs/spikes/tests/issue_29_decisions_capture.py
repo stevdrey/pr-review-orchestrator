@@ -25,6 +25,10 @@ MAX_BODY = 65_536
 ROUTES = {"ACTIONABLE", "INFORMATIONAL", "INSPECT_FINDING", "GATHER_EVIDENCE", "NEEDS_HUMAN"}
 
 
+class DispatchStarted(OSError):
+    """Evidence could not be saved after the run directory was created; requests may already be billed."""
+
+
 def encode(value):
     return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
 
@@ -73,13 +77,14 @@ def post(body, key):
         if len(data) > MAX_BODY:
             return None, "oversized_response"
         decision = json.loads(data)
-        if not isinstance(decision, dict) or decision.get("model") != MODEL:
+        if not isinstance(decision, dict):
             return None, "unexpected_model"
         capture = safe_response(decision)
         request_id = response.getheader("x-request-id", "")
         if re.fullmatch(r"[A-Za-z0-9_-]{1,128}", request_id):
             capture["request_id"] = request_id
-        return capture, None
+        # Keep the billed usage even when the model differs; the failure keeps the route with a human.
+        return capture, None if decision.get("model") == MODEL else "unexpected_model"
     except (OSError, http.client.HTTPException, ValueError):
         return None, "response_unavailable"
     finally:
@@ -87,7 +92,11 @@ def post(body, key):
 
 
 def safe_response(decision):
-    capture = {"model": MODEL, "answers": [], "usage": {}}
+    model = decision.get("model")
+    capture = {
+        "model": model if isinstance(model, str) and re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", model) else None,
+        "answers": [], "usage": {},
+    }
     answers = decision.get("answers")
     if isinstance(answers, list) and len(answers) == 1:
         answer = answers[0]
@@ -138,7 +147,8 @@ def capture(directory, requests, key, usd_budget, token_budget, send=post):
             or reserved_usd > usd_budget or reserved_tokens > token_budget):
         raise ValueError("budget_denied")
 
-    directory.mkdir(mode=0o700)  # The run directory is the one-time permit. Never reopen it for sending.
+    # Each run directory permits one run. A new directory is a new run, so check earlier runs before approving one.
+    directory.mkdir(mode=0o700)
     parent = os.open(directory.parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
         os.fsync(parent)
@@ -155,32 +165,38 @@ def capture(directory, requests, key, usd_budget, token_budget, send=post):
 
     result = {"cases": {}, "observedBilledUsd": None}
     stop = None
-    save(directory, "captures.json", result)
-    for case in requests:
-        start = time.monotonic_ns()
-        response, stop = send(encode(case["request"]), key)
-        elapsed = (time.monotonic_ns() - start) / 1_000_000
-        if not stop:
-            usage = response["usage"]
-            if not {"input_tokens", "output_tokens"} <= usage.keys():
-                stop = "usage_unavailable"
-            elif usage["input_tokens"] + usage["output_tokens"] > TOKENS_PER_CALL:
-                stop = "usage_exceeds_reservation"
-        attempt = {
-            "requestSha256": case["requestSha256"], "elapsedMs": elapsed, "response": response,
-        }
-        if stop:
-            attempt["failure"] = stop
-        result["cases"][case["id"]] = attempt
+    try:
         save(directory, "captures.json", result)
-        if stop:
-            break
-    summary = {
-        "finishedAtUtc": datetime.now(timezone.utc).isoformat(),
-        "attempts": len(result["cases"]),
-        "stop": stop,
-    }
-    save(directory, "outcome.json", summary)
+        for case in requests:
+            start = time.monotonic_ns()
+            try:
+                response, stop = send(encode(case["request"]), key)
+            except Exception:
+                response, stop = None, "send_error"
+            elapsed = (time.monotonic_ns() - start) / 1_000_000
+            if not stop:
+                usage = response["usage"]
+                if not {"input_tokens", "output_tokens"} <= usage.keys():
+                    stop = "usage_unavailable"
+                elif usage["input_tokens"] + usage["output_tokens"] > TOKENS_PER_CALL:
+                    stop = "usage_exceeds_reservation"
+            attempt = {
+                "requestSha256": case["requestSha256"], "elapsedMs": elapsed, "response": response,
+            }
+            if stop:
+                attempt["failure"] = stop
+            result["cases"][case["id"]] = attempt
+            save(directory, "captures.json", result)
+            if stop:
+                break
+        summary = {
+            "finishedAtUtc": datetime.now(timezone.utc).isoformat(),
+            "attempts": len(result["cases"]),
+            "stop": stop,
+        }
+        save(directory, "outcome.json", summary)
+    except OSError as error:
+        raise DispatchStarted("evidence_write_failed") from error
     return summary
 
 
@@ -194,6 +210,9 @@ def main():
     try:
         key = read_key(args.key_file.expanduser())
         summary = capture(args.run_directory, fixture_requests(), key, args.approved_usd, args.approved_tokens)
+    except DispatchStarted:
+        parser.exit(1, "Capture stopped after requests may have been sent: evidence could not be saved. "
+                       "Inspect the run directory and reconcile billing before any new run.\n")
     except FileExistsError:
         parser.exit(1, "Capture stopped: run directory already exists. Inspect its evidence before any new run.\n")
     except (OSError, ValueError, InvalidOperation, subprocess.SubprocessError):
