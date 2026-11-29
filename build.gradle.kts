@@ -43,11 +43,21 @@ val postgresImage = providers.fileContents(composeFile).asText.map { compose ->
     Regex("""(?m)^\s*image:\s*(postgres\S*@sha256:[0-9a-f]{64})\s*$""").find(compose)?.groupValues?.get(1)
         ?: throw GradleException("compose.yaml must pin the postgres image by digest")
 }
+val decisionsSpikeCapture = layout.projectDirectory.file("docs/spikes/evidence/issue-29-decisions-2026-11-29.json")
 
 tasks.withType<Test> {
     useJUnitPlatform()
     inputs.file(composeFile)
+    inputs.file(decisionsSpikeCapture).withPathSensitivity(PathSensitivity.RELATIVE)
     systemProperty("test.postgres.image", postgresImage.get())
+}
+
+tasks.register<JavaExec>("decisionsRoutingSpike") {
+    group = "verification"
+    description = "Evaluate advisory review routing on synthetic fixtures without provider calls."
+    classpath = sourceSets.test.get().runtimeClasspath
+    mainClass = "io.github.stevdrey.prrevieworchestrator.spikes.DecisionsRoutingSpike"
+    javaLauncher = javaToolchains.launcherFor(java.toolchain)
 }
 
 tasks.withType<AbstractArchiveTask> {

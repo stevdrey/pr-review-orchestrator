@@ -32,6 +32,8 @@ Issue #27 adds [versioned repository review policy and local operator controls](
 
 Issue #28 adds [provider usage accounting and daily hard caps](development/provider-usage-budget.md). A shared PostgreSQL budget reserves tokens and USD before each metered attempt, records partial or terminal usage, and fences replays. Live provider accounting and Codex billing attribution still require verified adapter capabilities.
 
+Issue #29's [Decisions routing spike](spikes/issue-29-decisions-routing.md) compares the rule-only baseline with 22 live Decisions calls on synthetic fixtures. It records the confusion matrices, latency and reconciled provider cost. A missed human escalation supports keeping production routing deterministic.
+
 | Phase | Priority | Outcome | Exit condition |
 | --- | --- | --- | --- |
 | [EPIC 1](https://github.com/stevdrey/pr-review-orchestrator/issues/1) — Foundations & GitHub App | P0 | Java 27 / Spring Boot skeleton, Postgres/Flyway, verified GitHub webhooks, durable event inbox | Replay and unauthorized events do not cause duplicate/unauthorized actions |
