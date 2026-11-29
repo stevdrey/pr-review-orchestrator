@@ -430,12 +430,96 @@ class DatabaseIntegrationTest {
     }
 
     @Test
+    void orphanAlertsFollowTheLatestPolicyForTheWaitingReviewStage() throws SQLException {
+        execute("UPDATE installation_repositories SET enabled = true WHERE installation_id = 101 AND repository_id = 1001");
+        execute("""
+                INSERT INTO pr_review_states (installation_id, repository_id, pr_number, head_sha, state, baseline_clean_sha, created_at)
+                VALUES (101, 1001, 7, ?, 'WAITING_FOR_REVIEW', NULL, now() - interval '2 hours'),
+                       (101, 1001, 8, ?, 'DEEP_REVIEW', ?, now() - interval '2 hours')
+                """, HEAD, HEAD, HEAD);
+        assertEquals(0, orphanAlertCount(), "unconfigured repository");
+
+        appendAlertPolicy(1, "BASELINE", new String[] {"codex"}, 6);
+        assertEquals(1, orphanAlertCount());
+        assertEquals(1, count("""
+                SELECT count(*) FROM operator_review_alerts WHERE alert = 'ORPHANED_REVIEW' AND pr_number = 7
+                """));
+
+        appendAlertPolicy(2, "DEEP", new String[0], 6);
+        assertEquals(0, orphanAlertCount(), "no provider");
+        appendAlertPolicy(3, "DEEP", new String[] {"codex"}, 0);
+        assertEquals(0, orphanAlertCount(), "zero iteration cap");
+
+        appendAlertPolicy(4, "DEEP", new String[] {"codex"}, 6);
+        assertEquals(1, orphanAlertCount());
+        assertEquals(1, count("""
+                SELECT count(*) FROM operator_review_alerts WHERE alert = 'ORPHANED_REVIEW' AND pr_number = 8
+                """));
+    }
+
+    private void appendAlertPolicy(int version, String stage, String[] providers, int cap) throws SQLException {
+        execute("""
+                INSERT INTO repository_review_policy_operators (installation_id, repository_id, database_role, actor_id)
+                VALUES (101, 1001, session_user, 1) ON CONFLICT DO NOTHING
+                """);
+        execute("""
+                INSERT INTO repository_review_policy_versions (installation_id, repository_id, version, stages, providers,
+                    require_passing_ci, iteration_cap, held, changed_by, change_kind)
+                VALUES (101, 1001, ?, ARRAY[?]::text[], ?, false, ?, false, 1, 'CONFIGURE')
+                """, version, stage, connection.createArrayOf("text", providers), cap);
+    }
+
+    private int orphanAlertCount() throws SQLException {
+        return count("SELECT count(*) FROM operator_review_alerts WHERE alert = 'ORPHANED_REVIEW'");
+    }
+
+    @Test
+    void observerCanSeeOnlyAllowlistedTerminalReasonsForPoisonInboxAndOutboxWork() throws SQLException {
+        UUID inbox = UUID.randomUUID();
+        UUID outbox = UUID.randomUUID();
+        var unsafe = "private-error-source-fixture";
+        insertEvent(inbox, UUID.randomUUID().toString());
+        insertCommand(outbox, "poison-observability-fixture", HEAD);
+        execute("""
+                UPDATE inbox_events SET status = 'DEAD', attempts = 1, processed_at = now(), last_error_code = ? WHERE id = ?
+                """, unsafe, inbox);
+        execute("""
+                UPDATE outbox_commands SET command_type = 'FIX', status = 'DEAD', attempts = 5,
+                    completed_at = now(), last_error_code = ? WHERE id = ?
+                """, unsafe, outbox);
+        execute("""
+                INSERT INTO queue_transitions (queue, work_id, correlation_id, attempt, outcome, error_code)
+                SELECT 'INBOX', id, correlation_id, attempts, 'DEAD', 'INVALID_EVENT' FROM inbox_events WHERE id = ?
+                UNION ALL
+                SELECT 'OUTBOX', id, correlation_id, attempts, 'DEAD', 'LEASE_EXHAUSTED' FROM outbox_commands WHERE id = ?
+                """, inbox, outbox);
+        execute("CREATE ROLE review_poison_observer_fixture NOLOGIN");
+        execute("GRANT SELECT ON operator_review_alerts TO review_poison_observer_fixture");
+        execute("SET LOCAL ROLE review_poison_observer_fixture");
+        try {
+            assertEquals(1, count("""
+                    SELECT count(*) FROM operator_review_alerts
+                    WHERE alert = 'POISON_EVENT' AND alert_key = ? AND reason = 'INVALID_EVENT'
+                    """, "inbox:" + inbox));
+            assertEquals(1, count("""
+                    SELECT count(*) FROM operator_review_alerts
+                    WHERE alert = 'POISON_EVENT' AND alert_key = ? AND reason = 'LEASE_EXHAUSTED'
+                    """, "command:" + outbox));
+            assertEquals(0, count("SELECT count(*) FROM operator_review_alerts WHERE reason = ?", unsafe));
+            reject("42501", () -> count("SELECT count(*) FROM queue_transitions"));
+        } finally {
+            execute("RESET ROLE");
+        }
+    }
+
+    @Test
     void operatorViewsExposeSafeEvidenceAndAlertOnlyWhenCurrentReviewWorkIsOverdue() throws SQLException {
         UUID delivery = UUID.randomUUID();
         UUID correlation = UUID.randomUUID();
         UUID command = UUID.randomUUID();
         var sensitive = "private-fixture-source-and-credential-marker";
         execute("UPDATE installation_repositories SET enabled = true WHERE installation_id = 101 AND repository_id = 1001");
+        appendAlertPolicy(1, "BASELINE", new String[] {"fixture-provider"}, 6);
         execute("""
                 INSERT INTO pr_review_states (installation_id, repository_id, pr_number, head_sha, state, created_at)
                 VALUES (101, 1001, 7, ?, 'WAITING_FOR_REVIEW', now() - interval '2 hours')
@@ -468,7 +552,9 @@ class DatabaseIntegrationTest {
                     WHERE command_id = ? AND correlation_id = ? AND delivery_id = ? AND head_sha = ? AND delivery_head_sha = ?
                     """, command, correlation, delivery.toString(), HEAD, NEXT_HEAD));
             assertEquals(5000, count("SELECT processing_ms FROM operator_github_deliveries WHERE correlation_id = ?", correlation));
-            assertEquals(1, count("SELECT count(*) FROM operator_review_alerts WHERE alert = 'POISON_EVENT' AND correlation_id = ?", correlation));
+            assertEquals(1, count("""
+                    SELECT count(*) FROM operator_review_alerts WHERE alert = 'POISON_EVENT' AND correlation_id = ? AND reason = 'DEAD'
+                    """, correlation));
             assertEquals(1, count("SELECT findings FROM operator_finding_counts WHERE cycle_id = ?", cycleId));
             for (String view : new String[] {"operator_review_actions", "operator_review_alerts",
                     "operator_github_deliveries", "operator_finding_counts"}) {

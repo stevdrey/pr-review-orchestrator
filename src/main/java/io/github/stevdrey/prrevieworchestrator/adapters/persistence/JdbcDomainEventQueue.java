@@ -49,6 +49,7 @@ public final class JdbcDomainEventQueue implements DomainEventQueue {
                 UPDATE pr_event_deliveries d SET
                     status = CASE WHEN attempts = ? THEN 'DEAD' ELSE 'PENDING' END,
                     last_outcome = CASE WHEN attempts = ? THEN 'LEASE_EXPIRED' ELSE 'IN_FLIGHT' END,
+                    dead_lettered_at = CASE WHEN attempts = ? THEN clock_timestamp() END,
                     attempts = least(attempts + 1, ?),
                     available_at = clock_timestamp() + interval '30 seconds'
                 FROM next WHERE (d.subscription_id, d.event_id) = (next.subscription_id, next.event_id)
@@ -57,7 +58,7 @@ public final class JdbcDomainEventQueue implements DomainEventQueue {
             if (!rs.next() || "DEAD".equals(rs.getString("status"))) return Optional.empty();
             return Optional.of(new Claim(rs.getObject("subscription_id", UUID.class),
                     rs.getObject("event_id", UUID.class), rs.getInt("attempts")));
-        }, MAX_ATTEMPTS, MAX_ATTEMPTS, MAX_ATTEMPTS));
+        }, MAX_ATTEMPTS, MAX_ATTEMPTS, MAX_ATTEMPTS, MAX_ATTEMPTS));
     }
 
     @Override
@@ -144,9 +145,10 @@ public final class JdbcDomainEventQueue implements DomainEventQueue {
         long delaySeconds = 5L << (claim.attempt() - 1);
         jdbc.update("""
                 UPDATE pr_event_deliveries SET status = ?, last_outcome = ?,
-                    available_at = clock_timestamp() + ? * interval '1 second'
+                    available_at = clock_timestamp() + ? * interval '1 second',
+                    dead_lettered_at = CASE WHEN ? = 'DEAD' THEN clock_timestamp() END
                 WHERE subscription_id = ? AND event_id = ?
-                """, status, outcome, delaySeconds, claim.subscriptionId(), claim.eventId());
+                """, status, outcome, delaySeconds, status, claim.subscriptionId(), claim.eventId());
     }
 
     private <T> T transaction(Supplier<T> operation) {

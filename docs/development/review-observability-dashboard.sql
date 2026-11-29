@@ -59,7 +59,7 @@ GROUP BY alert
 ORDER BY alert;
 SELECT alert, alert_key, installation_id, repository_id, pr_number, head_sha, correlation_id, since, reason
 FROM operator_review_alerts
-ORDER BY since DESC, alert_key
+ORDER BY since DESC NULLS LAST, alert_key
 LIMIT 50;
 
 COMMIT;

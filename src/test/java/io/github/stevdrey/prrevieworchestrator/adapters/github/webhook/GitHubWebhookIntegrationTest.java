@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
 import io.github.stevdrey.prrevieworchestrator.PrReviewOrchestratorApplication;
+import io.github.stevdrey.prrevieworchestrator.adapters.persistence.RepositoryPolicyFixtures;
 import java.io.ByteArrayInputStream;
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -111,10 +112,7 @@ class GitHubWebhookIntegrationTest {
 
     @Test
     void orphanAlertFollowsSignedCloseDraftAndReopenObservations() throws Exception {
-        jdbc.update("""
-                INSERT INTO pr_review_states (installation_id, repository_id, pr_number, head_sha, state, created_at)
-                VALUES (101, 1001, 7, ?, 'WAITING_FOR_REVIEW', now() - interval '2 hours')
-                """, HEAD);
+        trackOverdueReview();
         assertEquals(1, orphanAlerts());
 
         // Closing a PR suppresses its alert even if the local review state tracks an older head.
@@ -140,14 +138,19 @@ class GitHubWebhookIntegrationTest {
 
     @Test
     void orphanAlertFallsBackToAcceptedLifecycleOrderWhenProviderMetadataIsAbsent() throws Exception {
-        jdbc.update("""
-                INSERT INTO pr_review_states (installation_id, repository_id, pr_number, head_sha, state, created_at)
-                VALUES (101, 1001, 7, ?, 'WAITING_FOR_REVIEW', now() - interval '2 hours')
-                """, HEAD);
+        trackOverdueReview();
         assertEquals(202, send("pull_request", UUID.randomUUID().toString(), pullRequest("converted_to_draft", HEAD)).statusCode());
         assertEquals(0, orphanAlerts());
         assertEquals(202, send("pull_request", UUID.randomUUID().toString(), pullRequest("ready_for_review", HEAD)).statusCode());
         assertEquals(1, orphanAlerts());
+    }
+
+    private void trackOverdueReview() {
+        RepositoryPolicyFixtures.allowReviews(jdbc, "codex");
+        jdbc.update("""
+                INSERT INTO pr_review_states (installation_id, repository_id, pr_number, head_sha, state, created_at)
+                VALUES (101, 1001, 7, ?, 'WAITING_FOR_REVIEW', now() - interval '2 hours')
+                """, HEAD);
     }
 
     private int orphanAlerts() {

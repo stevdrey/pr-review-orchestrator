@@ -38,7 +38,7 @@ WHERE i.installation_id = 101 AND r.repository_id = 202
 RETURNING id;
 ```
 
-Require the returned ID before starting a new subscription. The database binding is immutable. Register a new UUID to change the filter or destination. The delivery worker independently verifies the active membership and deployment allowlist before sending. When separating database roles, account for PostgreSQL row-lock privileges on the subscription and membership in addition to reads and queue updates. Keep subscription registration and revocation privileges with the trusted operator.
+Require the returned ID before starting a new subscription. The database binding is immutable. Register a new UUID to change the filter or destination. The delivery worker independently verifies the active membership and deployment allowlist before sending. When separating database roles, account for PostgreSQL row-lock privileges on the subscription and membership in addition to reads and queue updates. Include `dead_lettered_at` in the delivery worker's update grant. Keep subscription registration and revocation privileges with the trusted operator.
 
 Grant the transition writer only the V19 columns used for event capture. The trigger generates the event ID before inserting and reuses it for fanout, so the writer needs no read access to events, deliveries or callback fingerprints.
 
@@ -66,7 +66,7 @@ WHERE id = '11111111-2222-4333-8444-555555555555' AND revoked_at IS NULL;
 
 Revocation is permanent for that ID. It waits for an in-flight bounded send that already holds the subscription lock. Once committed, revocation prevents new sends and pending retries, including leases claimed earlier. New transitions exclude revoked subscribers. Queued attempts that reach the revocation check become `CANCELLED`. A receiver may still process bytes accepted during an earlier send. Disabling repository authorization also prevents further sends while denied. Remove an obsolete key and configured callback from delivery replicas after revocation.
 
-Inspect `pr_event_deliveries` by `status`, `attempts`, `available_at` and `last_outcome`; correlate `event_id` with the trace UUID stored in `pr_domain_events.transition_id`. `DEAD` and `CANCELLED` are terminal. Ops retain control over data retention and backlog monitoring. Disabling the worker leaves the local event record and queued deliveries intact.
+Inspect `pr_event_deliveries` by `status`, `attempts`, `available_at`, `last_outcome` and `dead_lettered_at`. Correlate `event_id` with the trace UUID stored in `pr_domain_events.transition_id`. `DEAD` and `CANCELLED` are terminal. The queue records the dead-letter timestamp when settlement fails permanently or the final lease expires. Earlier dead deliveries can have an unknown timestamp. Ops retain control over data retention and backlog monitoring. Disabling the worker leaves the local event record and queued deliveries intact.
 
 ## Provider capabilities
 

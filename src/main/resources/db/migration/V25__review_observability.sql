@@ -25,6 +25,10 @@ ALTER TABLE review_requests
         AND request_trigger IN ('PR_OPENED', 'PR_READY', 'PR_SYNCHRONIZE', 'PR_REOPENED')));
 CREATE INDEX review_requests_source_delivery_idx ON review_requests (source_delivery_id) WHERE source_delivery_id IS NOT NULL;
 
+-- Existing dead deliveries have no reliable terminal timestamp.
+ALTER TABLE pr_event_deliveries ADD COLUMN dead_lettered_at timestamptz
+    CHECK (dead_lettered_at IS NULL OR status = 'DEAD');
+
 ALTER TABLE queue_transitions DROP CONSTRAINT queue_transitions_error_code_check;
 ALTER TABLE queue_transitions ADD CONSTRAINT queue_transitions_error_code_check CHECK (error_code IN (
     'INTERNAL_ERROR', 'AUTHORIZATION_DENIED', 'AUTHORIZATION_UNAVAILABLE', 'INVALID_EVENT', 'UNSUPPORTED_COMMAND',
@@ -135,8 +139,8 @@ CREATE VIEW operator_orphaned_reviews AS
     FROM pr_review_states s
     JOIN installations i USING (installation_id)
     JOIN installation_repositories m USING (installation_id, repository_id)
-    LEFT JOIN LATERAL (
-        SELECT held FROM repository_review_policy_versions p
+    JOIN LATERAL (
+        SELECT held, stages, providers, iteration_cap FROM repository_review_policy_versions p
         WHERE (p.installation_id, p.repository_id) = (s.installation_id, s.repository_id)
         ORDER BY version DESC LIMIT 1
     ) p ON true
@@ -171,7 +175,9 @@ CREATE VIEW operator_orphaned_reviews AS
         WHERE (v.installation_id, v.repository_id, v.pr_number) = (s.installation_id, s.repository_id, s.pr_number)
             AND v.action IN ('UPDATE_HEAD', 'CONFIRM_HEAD')
     ) visit
-    WHERE i.status = 'ACTIVE' AND m.enabled AND NOT COALESCE(p.held, false)
+    WHERE i.status = 'ACTIVE' AND m.enabled AND NOT p.held
+        AND p.iteration_cap > 0 AND cardinality(p.providers) > 0
+        AND (CASE WHEN s.state = 'DEEP_REVIEW' THEN 'DEEP' ELSE 'BASELINE' END) = ANY (p.stages)
         AND COALESCE(lifecycle.reviewable, true)
         AND (s.state IN ('WAITING_FOR_REVIEW', 'REVIEWING') OR (s.state = 'DEEP_REVIEW' AND s.deep_clean_sha IS NULL))
         AND COALESCE(t.occurred_at, s.created_at) <= statement_timestamp() - interval '1 hour'
@@ -207,16 +213,28 @@ CREATE VIEW operator_orphaned_reviews AS
         );
 
 CREATE VIEW operator_review_alerts AS
-    SELECT 'POISON_EVENT'::text AS alert, 'inbox:' || id AS alert_key, installation_id, repository_id, pr_number,
-        head_sha, correlation_id, processed_at AS since, 'DEAD'::text AS reason
-    FROM inbox_events WHERE status = 'DEAD'
-    UNION ALL
-    SELECT 'POISON_EVENT', 'command:' || o.id, o.installation_id, o.repository_id, c.pr_number,
-        o.expected_head_sha, o.correlation_id, o.completed_at, 'DEAD'
-    FROM outbox_commands o JOIN review_cycles c ON c.id = o.review_cycle_id WHERE o.status = 'DEAD'
+    WITH dead_queue_work AS (
+        SELECT 'INBOX'::text AS queue, id AS work_id, 'inbox:' || id AS alert_key, installation_id,
+            repository_id, pr_number, head_sha, correlation_id, processed_at AS since
+        FROM inbox_events WHERE status = 'DEAD'
+        UNION ALL
+        SELECT 'OUTBOX', o.id, 'command:' || o.id, o.installation_id, o.repository_id, c.pr_number,
+            o.expected_head_sha, o.correlation_id, o.completed_at
+        FROM outbox_commands o JOIN review_cycles c ON c.id = o.review_cycle_id WHERE o.status = 'DEAD'
+    )
+    SELECT 'POISON_EVENT'::text AS alert, w.alert_key, w.installation_id, w.repository_id, w.pr_number,
+        w.head_sha, w.correlation_id, w.since, COALESCE(j.error_code, 'DEAD') AS reason
+    FROM dead_queue_work w
+    LEFT JOIN LATERAL (
+        SELECT q.error_code FROM queue_transitions q
+        WHERE q.queue = w.queue AND q.work_id = w.work_id AND q.correlation_id = w.correlation_id
+            AND q.outcome = 'DEAD'
+        ORDER BY q.occurred_at DESC, q.id DESC
+        LIMIT 1
+    ) j ON true
     UNION ALL
     SELECT 'POISON_EVENT', 'subscription:' || d.subscription_id || '/' || d.event_id, e.installation_id,
-        e.repository_id, e.pr_number, t.resulting_head_sha, NULL, t.occurred_at, d.last_outcome
+        e.repository_id, e.pr_number, t.resulting_head_sha, NULL, d.dead_lettered_at, d.last_outcome
     FROM pr_event_deliveries d JOIN pr_domain_events e ON e.id = d.event_id
     JOIN pr_review_transitions t USING (installation_id, repository_id, pr_number, transition_id)
     WHERE d.status = 'DEAD'
