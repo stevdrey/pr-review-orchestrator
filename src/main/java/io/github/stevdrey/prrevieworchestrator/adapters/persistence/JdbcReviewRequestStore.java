@@ -63,6 +63,7 @@ public final class JdbcReviewRequestStore implements ReviewRequestStore {
             var pr = request.pr();
             authorize.run();
             PostgresLocks.lockPr(jdbc, pr);
+            if (request.sourceDeliveryId() != null) requireSourceDelivery(request);
             var existing = jdbc.query("""
                     SELECT id, state FROM review_requests WHERE request_key = ?
                     """, (rs, row) -> new Reservation(rs.getObject("id", UUID.class),
@@ -110,16 +111,37 @@ public final class JdbcReviewRequestStore implements ReviewRequestStore {
             UUID id = UUID.randomUUID();
             jdbc.update("""
                     INSERT INTO review_requests (id, request_key, installation_id, repository_id, pr_number,
-                        head_sha, stage, provider, actor_id, head_epoch, iteration, planned_command_id, repository_policy_version)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        head_sha, stage, provider, actor_id, head_epoch, iteration, planned_command_id,
+                        repository_policy_version, request_trigger, source_delivery_id)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """, id, request.key(), request.pr().scope().installationId(), request.pr().scope().repositoryId(),
                     request.pr().number(), request.headSha(), request.stage(), request.provider(), actorId,
-                    request.headEpoch(), used + 1, request.plannedCommandId(), pinned.version());
+                    request.headEpoch(), used + 1, request.plannedCommandId(), pinned.version(), request.trigger().name(),
+                    request.sourceDeliveryId());
             if (sandboxBudget != null) sandboxBudget.reserve(request);
             return new Reservation(id, State.RESERVED, true);
         });
         if (reservation == null) throw new ReviewRequestFailure(LIMIT_REACHED);
         return reservation;
+    }
+
+    private void requireSourceDelivery(ReviewRequest request) {
+        String action = switch (request.trigger()) {
+            case PR_OPENED -> "opened";
+            case PR_READY -> "ready_for_review";
+            case PR_SYNCHRONIZE -> "synchronize";
+            case PR_REOPENED -> "reopened";
+            default -> throw new ReviewRequestFailure(UNSUPPORTED_TRIGGER);
+        };
+        var pr = request.pr();
+        boolean matched = Boolean.TRUE.equals(jdbc.queryForObject("""
+                SELECT EXISTS (SELECT 1 FROM inbox_events
+                    WHERE id = ? AND event_type = 'pull_request' AND event_action = ?
+                        AND delivery_id ~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+                        AND (installation_id, repository_id, pr_number, head_sha) = (?, ?, ?, ?))
+                """, Boolean.class, request.sourceDeliveryId(), action, pr.scope().installationId(),
+                pr.scope().repositoryId(), pr.number(), request.headSha()));
+        if (!matched) throw new ReviewRequestFailure(UNSUPPORTED_TRIGGER);
     }
     @Override public void send(ReviewRequest request, UUID id, Runnable guards, Function<Runnable, Receipt> effect) {
         requireIndependentDispatch();

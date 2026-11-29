@@ -22,9 +22,12 @@ import java.util.concurrent.CompletableFuture;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.DynamicPropertyRegistry;
@@ -82,8 +85,12 @@ class GitHubWebhookIntegrationTest {
     }
 
     @Test
-    void signedDeliveryCommitsOnlyMetadataBeforeAcknowledgement() throws Exception {
-        byte[] body = pullRequest("opened", HEAD);
+    @ExtendWith(OutputCaptureExtension.class)
+    void signedDeliveryCommitsOnlyMetadataBeforeAcknowledgement(CapturedOutput output) throws Exception {
+        String privateBody = "proprietary-source-fixture-marker";
+        byte[] body = new String(pullRequest("opened", HEAD), StandardCharsets.UTF_8)
+                .stripTrailing().replaceFirst("}$", ",\"body\":\"" + privateBody + "\"}")
+                .getBytes(StandardCharsets.UTF_8);
         String delivery = UUID.randomUUID().toString();
         var response = send("pull_request", delivery, body);
         assertEquals(202, response.statusCode(), response.body());
@@ -96,6 +103,9 @@ class GitHubWebhookIntegrationTest {
                 .containsEntry("payload_sha256", HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(body)));
         assertThat(row.get("verified_at")).isNotNull();
         assertEquals(row.get("correlation_id").toString(), response.headers().firstValue("X-Correlation-ID").orElseThrow());
+        assertThat(output.getAll()).contains("event=github_delivery_acknowledged correlation_id="
+                        + row.get("correlation_id") + " duplicate=false elapsed_ms=")
+                .doesNotContain(privateBody, SECRET, GitHubWebhookSecurityTest.sign(SECRET, body));
         assertEquals(0, count("outbox_commands"));
     }
 

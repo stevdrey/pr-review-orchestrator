@@ -43,7 +43,7 @@ public final class JdbcProviderBudget implements ProviderBudget {
 
     @Override public boolean reserveForDispatch(Attempt attempt) {
         Objects.requireNonNull(attempt);
-        return transaction(() -> {
+        var admission = transaction(() -> {
             var scope = attempt.attribution().pr().scope();
             // JdbcInstallationAuthorization holds FOR SHARE locks until this transaction ends, so a
             // concurrent revocation waits for the admission to commit.
@@ -52,7 +52,7 @@ public final class JdbcProviderBudget implements ProviderBudget {
             var existing = load(attempt.invocationId(), attempt.ordinal());
             if (existing != null) {
                 requireSameAttempt(attempt, existing);
-                return false;
+                return new Admission(false, null);
             }
             if (attempt.ordinal() > 1) requireRetryablePredecessor(attempt);
             boolean held = Boolean.TRUE.equals(jdbc.queryForObject("""
@@ -60,16 +60,28 @@ public final class JdbcProviderBudget implements ProviderBudget {
                         SELECT 1 FROM provider_usage_reports WHERE exceeds_bound AND report_sequence > ?
                     )
                     """, Boolean.class, policy.clearedThroughReport()));
-            if (held) throw new Failure(ACCOUNTING_HOLD);
-
             // Select the database time after acquiring the lock, including when waiting across midnight.
             var now = jdbc.queryForObject("SELECT clock_timestamp()", OffsetDateTime.class);
             var day = now.withOffsetSameInstant(ZoneOffset.UTC).toLocalDate();
-            requireCapacity(attempt, day, policy);
+            Failure.Code denial = held ? ACCOUNTING_HOLD : capacityDenial(attempt, day, policy);
+            if (denial != null) {
+                jdbc.update("""
+                        INSERT INTO provider_budget_denials (invocation_id, ordinal, budget_day, reason,
+                            installation_id, repository_id, pr_number, head_sha, denied_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING
+                        """, attempt.invocationId(), attempt.ordinal(), day, denial.name(), scope.installationId(),
+                        scope.repositoryId(), attempt.attribution().pr().number(), attempt.attribution().headSha(), now);
+                return new Admission(false, denial);
+            }
             insertAttempt(attempt, now, day);
-            return true;
+            return new Admission(true, null);
         });
+        // Commit the operator evidence before returning the denial. No permit was created.
+        if (admission.denial() != null) throw new Failure(admission.denial());
+        return admission.reserved();
     }
+
+    private record Admission(boolean reserved, Failure.Code denial) {}
 
     @Override public void reconcile(Attempt attempt, Report report) {
         Objects.requireNonNull(attempt);
@@ -206,7 +218,7 @@ public final class JdbcProviderBudget implements ProviderBudget {
         return new Limit(rs.getLong(scope + "_tokens"), rs.getLong(scope + "_usd_micros"));
     }
 
-    private void requireCapacity(Attempt attempt, LocalDate day, Policy policy) {
+    private Failure.Code capacityDenial(Attempt attempt, LocalDate day, Policy policy) {
         var pr = attempt.attribution().pr();
         var used = jdbc.queryForObject("""
                 SELECT
@@ -226,10 +238,11 @@ public final class JdbcProviderBudget implements ProviderBudget {
                 """, (rs, row) -> new Totals(totals(rs, "global"), totals(rs, "installation"),
                 totals(rs, "repository"), totals(rs, "pr")), pr.scope().installationId(),
                 pr.scope().repositoryId(), pr.scope().repositoryId(), pr.number(), day);
-        requireCapacity(attempt, used.global(), policy.global(), GLOBAL_LIMIT);
-        requireCapacity(attempt, used.installation(), policy.installation(), INSTALLATION_LIMIT);
-        requireCapacity(attempt, used.repository(), policy.repository(), REPOSITORY_LIMIT);
-        requireCapacity(attempt, used.pr(), policy.pr(), PR_LIMIT);
+        if (insufficient(attempt, used.global(), policy.global())) return GLOBAL_LIMIT;
+        if (insufficient(attempt, used.installation(), policy.installation())) return INSTALLATION_LIMIT;
+        if (insufficient(attempt, used.repository(), policy.repository())) return REPOSITORY_LIMIT;
+        if (insufficient(attempt, used.pr(), policy.pr())) return PR_LIMIT;
+        return null;
     }
 
     private Amount totals(ResultSet rs, String scope) throws SQLException {
@@ -237,11 +250,9 @@ public final class JdbcProviderBudget implements ProviderBudget {
         return new Amount(rs.getBigDecimal(scope + "_tokens"), rs.getBigDecimal(scope + "_usd_micros"));
     }
 
-    private void requireCapacity(Attempt attempt, Amount used, Limit limit, Failure.Code code) {
-        if (used.tokens().compareTo(BigDecimal.valueOf(limit.tokens() - attempt.maxTokens())) > 0
-                || used.usdMicros().compareTo(BigDecimal.valueOf(limit.usdMicros() - attempt.maxUsdMicros())) > 0) {
-            throw new Failure(code);
-        }
+    private boolean insufficient(Attempt attempt, Amount used, Limit limit) {
+        return used.tokens().compareTo(BigDecimal.valueOf(limit.tokens() - attempt.maxTokens())) > 0
+                || used.usdMicros().compareTo(BigDecimal.valueOf(limit.usdMicros() - attempt.maxUsdMicros())) > 0;
     }
 
     private void insertAttempt(Attempt attempt, OffsetDateTime now, LocalDate day) {

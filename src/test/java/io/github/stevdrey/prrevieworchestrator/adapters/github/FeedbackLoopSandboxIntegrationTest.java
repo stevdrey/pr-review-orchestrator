@@ -378,6 +378,12 @@ class FeedbackLoopSandboxIntegrationTest {
                 SELECT count(*) FROM pr_review_transitions t JOIN review_requests r ON r.id = t.transition_id
                 WHERE t.action = 'START_REVIEW' AND r.planned_command_id IS NOT NULL
                 """, Integer.class));
+        assertEquals(1, jdbc.queryForObject("""
+                SELECT count(*) FROM operator_review_actions a JOIN operator_github_deliveries d USING (delivery_id, correlation_id)
+                WHERE a.head_sha = ? AND a.comment_id = 9001 AND a.request_state = 'COMMENT_CREATED'
+                    AND a.command_status = 'SUCCEEDED' AND a.request_trigger = 'PLANNED_REREVIEW'
+                    AND d.event_type IN ('pull_request', 'workflow_run')
+                """, Integer.class, latest));
     }
 
     @Test
@@ -562,6 +568,10 @@ class FeedbackLoopSandboxIntegrationTest {
 
         assertTrue(approved.get(), "the approval gate allowed the planned send");
         assertEquals("CANCELLED", jdbc.queryForObject("SELECT status FROM outbox_commands", String.class));
+        assertEquals(1, jdbc.queryForObject("""
+                SELECT count(*) FROM operator_review_alerts
+                WHERE alert = 'BUDGET_EXHAUSTED' AND reason = 'SANDBOX_LIMIT' AND head_sha = ? AND correlation_id IS NOT NULL
+                """, Integer.class, repository.fixedSha));
         assertEquals(1, count("review_requests"));
         assertEquals(WAITING_FOR_REVIEW, current().state());
         assertThat(github.comments()).isEmpty();
@@ -1674,7 +1684,8 @@ class FeedbackLoopSandboxIntegrationTest {
         step(MARK_READY, OPEN);
         step(START_REVIEW, OPEN);
         complete(opened);
-        return baseline(opened.observedHeadSha(), ReviewRequest.Trigger.PR_OPENED, 0);
+        return new ReviewRequest(PR, opened.observedHeadSha(), "BASELINE", "codex", ReviewRequest.Trigger.PR_OPENED,
+                52, false, 0, null, opened.lease().id());
     }
 
     private ReviewRequest moveToFix(Assessment initial) throws Exception {

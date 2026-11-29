@@ -34,6 +34,8 @@ Issue #28 adds [provider usage accounting and daily hard caps](development/provi
 
 Issue #29's [Decisions routing spike](spikes/issue-29-decisions-routing.md) compares the rule-only baseline with 22 live Decisions calls on synthetic fixtures. It records the confusion matrices, latency and reconciled provider cost. A missed human escalation supports keeping production routing deterministic.
 
+Issue #30 adds a private [review observability dashboard and operator alert feed](development/review-observability.md). Operators can investigate review actions by delivery and exact SHA, inspect usage and failure evidence, and monitor dead letters, budget denials and overdue reviews.
+
 | Phase | Priority | Outcome | Exit condition |
 | --- | --- | --- | --- |
 | [EPIC 1](https://github.com/stevdrey/pr-review-orchestrator/issues/1) — Foundations & GitHub App | P0 | Java 27 / Spring Boot skeleton, Postgres/Flyway, verified GitHub webhooks, durable event inbox | Replay and unauthorized events do not cause duplicate/unauthorized actions |

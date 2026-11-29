@@ -7,9 +7,12 @@ import io.github.stevdrey.prrevieworchestrator.ports.ReviewOutcomeStore;
 import java.util.Optional;
 import java.util.Objects;
 import java.util.UUID;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /** Internal boundary. Only an approved adapter may supply authenticated completion metadata. */
 public final class AssessReviewOutcome {
+    private static final Logger LOG = LoggerFactory.getLogger(AssessReviewOutcome.class);
     private final ReviewOutcomeStore store;
     private final RepositoryAuthorization authorization;
     private final Optional<CodexCompletionSource> codex;
@@ -30,7 +33,8 @@ public final class AssessReviewOutcome {
      */
     public ReviewOutcome assess(Assessment assessment) {
         requireDirectAssessment(assessment);
-        return store.assess(assessment, authorize(assessment.run()));
+        var outcome = store.assess(assessment, authorize(assessment.run()));
+        return report(outcome);
     }
 
     /** Unknown/ambiguous/actionable verdicts cannot create a clean-stage transition. */
@@ -40,7 +44,7 @@ public final class AssessReviewOutcome {
     }
 
     public ReviewOutcome assessCodex(Run run, long expectedVersion, UUID snapshotId) {
-        return store.assess(codexAssessment(run, expectedVersion, snapshotId), authorize(run));
+        return report(store.assess(codexAssessment(run, expectedVersion, snapshotId), authorize(run)));
     }
 
     public PullRequestReview recordCodexClean(Run run, long expectedVersion, UUID snapshotId,
@@ -61,6 +65,7 @@ public final class AssessReviewOutcome {
             result = codex.orElseThrow().terminalAttempt(run.pr(), trigger.getAsLong());
         } catch (RuntimeException unavailable) {
             // Keep provider diagnostics out of the outcome and still report retained findings.
+            LOG.warn("event=codex_completion_unavailable request_id={} head_sha={}", run.requestId(), run.headSha());
             return missing;
         }
         return result.filter(attempt -> {
@@ -81,5 +86,12 @@ public final class AssessReviewOutcome {
 
     private Runnable authorize(Run run) {
         return () -> authorization.requireAuthorized(run.pr().scope());
+    }
+
+    private ReviewOutcome report(ReviewOutcome outcome) {
+        var run = outcome.run();
+        LOG.info("event=review_assessed request_id={} cycle_id={} head_sha={} stage={} version={} verdict={} reason={}",
+                run.requestId(), run.cycleId(), run.headSha(), run.stage(), outcome.version(), outcome.verdict(), outcome.reason());
+        return outcome;
     }
 }

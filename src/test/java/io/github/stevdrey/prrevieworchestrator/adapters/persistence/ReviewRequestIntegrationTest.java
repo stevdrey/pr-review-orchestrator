@@ -65,6 +65,32 @@ class ReviewRequestIntegrationTest {
     }
     JdbcReviewRequestStore store() { return new JdbcReviewRequestStore(jdbc, new DataSourceTransactionManager(dataSource)); }
     CodexReviewAdapter adapter() { return new CodexReviewAdapter(authorization, store(), approval, comments, 42, 6); }
+
+    @Test void directReviewBindsTheAcceptedDeliveryAndRejectsAWrongShaBeforeSending() {
+        UUID event = UUID.randomUUID();
+        UUID correlation = UUID.randomUUID();
+        String delivery = UUID.randomUUID().toString();
+        jdbc.update("""
+                INSERT INTO inbox_events (id, delivery_id, event_type, event_action, installation_id,
+                    repository_id, pr_number, head_sha, payload_sha256, correlation_id, verified_at)
+                VALUES (?, ?, 'pull_request', 'opened', 101, 1001, 7, ?, ?, ?, now())
+                """, event, delivery, HEAD, "f".repeat(64), correlation);
+        var adapter = adapter();
+        var wrongHead = new ReviewRequest(PR, "b".repeat(40), "BASELINE", "codex", ReviewRequest.Trigger.PR_OPENED,
+                123, false, 0, null, event);
+        code(UNSUPPORTED_TRIGGER, () -> adapter.request(wrongHead));
+        assertEquals(0, effects.get());
+        var correct = new ReviewRequest(PR, HEAD, "BASELINE", "codex", ReviewRequest.Trigger.PR_OPENED,
+                123, false, 0, null, event);
+        assertEquals(COMMENT_CREATED, adapter.request(correct));
+        assertEquals(DUPLICATE, adapter.request(correct));
+        assertEquals(1, effects.get());
+        assertEquals(1, jdbc.queryForObject("""
+                SELECT count(*) FROM operator_review_actions WHERE delivery_id = ? AND correlation_id = ?
+                    AND head_sha = ? AND delivery_head_sha = ? AND comment_id = 1001 AND request_trigger = 'PR_OPENED'
+                """, Integer.class, delivery, correlation, HEAD, HEAD));
+    }
+
     ReviewLifecycle lifecycle() {
         return new ReviewLifecycle(new JdbcReviewStateStore(jdbc, new DataSourceTransactionManager(dataSource)), authorization);
     }
@@ -227,11 +253,11 @@ class ReviewRequestIntegrationTest {
 
         assertTrue(reserveBudget(store, original).created());
         assertFalse(reserveBudget(store, original).created());
-        code(ReviewRequestFailure.Code.POLICY_DENIED, () -> reserveBudget(store, samePr));
+        code(ReviewRequestFailure.Code.BUDGET_EXHAUSTED, () -> reserveBudget(store, samePr));
         assertEquals(4, reservedUnits("global"));
         assertEquals(4, reservedUnits("installation:101"));
         assertTrue(reserveBudget(store, secondPr).created());
-        code(ReviewRequestFailure.Code.POLICY_DENIED, () -> reserveBudget(store, thirdPr));
+        code(ReviewRequestFailure.Code.BUDGET_EXHAUSTED, () -> reserveBudget(store, thirdPr));
         assertEquals(8, reservedUnits("global"));
         assertEquals(8, reservedUnits("installation:101"));
         assertEquals(4, reservedUnits("pr:101:1001:7"));
@@ -252,7 +278,7 @@ class ReviewRequestIntegrationTest {
                     try {
                         return reserveBudget(budgetStore(terms), request).created();
                     } catch (ReviewRequestFailure denied) {
-                        assertEquals(ReviewRequestFailure.Code.POLICY_DENIED, denied.code());
+                        assertEquals(ReviewRequestFailure.Code.BUDGET_EXHAUSTED, denied.code());
                         return false;
                     }
                 }));

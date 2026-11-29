@@ -69,10 +69,36 @@ class ProviderBudgetIntegrationTest {
         var attempt = attempt(FIRST, 1, "model-a", 1, 1);
         var calls = new MeteredProviderCalls(budget());
         denies(GLOBAL_LIMIT, () -> calls.dispatch(attempt, () -> fail("Denied call reached provider")));
+        denies(GLOBAL_LIMIT, () -> calls.dispatch(attempt, () -> fail("Repeated denial reached provider")));
         limits(100, 100, 100, 100, 100);
         jdbc.update("UPDATE installation_repositories SET enabled = false WHERE installation_id = 101 AND repository_id = 1001");
         assertThrows(AuthorizationDenied.class, () -> calls.dispatch(attempt, () -> fail("Revoked call reached provider")));
         assertEquals(0, count("provider_usage_attempts"));
+        assertEquals(1, count("provider_budget_denials"));
+        assertEquals("GLOBAL_LIMIT", jdbc.queryForObject("""
+                SELECT reason FROM operator_review_alerts WHERE alert = 'BUDGET_EXHAUSTED' AND head_sha = ?
+                """, String.class, SHA));
+    }
+
+    @Test void operatorUsageSeparatesSettledCostFromRetainedHoldsAndProjectsSafeReasons() {
+        limits(100, 100, 100, 100, 100);
+        var budget = budget();
+        var measured = attempt(FIRST, 7, "model-a", 20, 20);
+        var uncertain = attempt(FIRST, 7, "model-a", 20, 20);
+        assertTrue(budget.reserveForDispatch(measured));
+        assertTrue(budget.reserveForDispatch(uncertain));
+        budget.reconcile(measured, report(Outcome.FAILED, Reason.RATE_LIMIT, 3L, 2L, 7L));
+        budget.reconcile(uncertain, report(Outcome.UNKNOWN, Reason.TIMEOUT, 1L, null, 2L));
+
+        assertEquals(1, jdbc.queryForObject("""
+                SELECT count(*) FROM operator_provider_usage WHERE provider = 'one' AND model = 'model-a' AND pr_number = 7
+                    AND attempts = 2 AND unresolved_attempts = 1 AND measured_attempts = 1
+                    AND measured_usd_micros = 7 AND charged_usd_micros = 27
+                """, Integer.class));
+        assertEquals(1, jdbc.queryForObject("""
+                SELECT count(*) FROM operator_provider_reports WHERE invocation_id = ? AND head_sha = ? AND reason = 'TIMEOUT'
+                    AND row_to_json(operator_provider_reports)::text NOT LIKE '%billing-account%'
+                """, Integer.class, uncertain.invocationId(), SHA));
     }
 
     @Test void globalRaceSharesATokenAndMoneyCapAcrossProvidersAndInstallations() throws Exception {

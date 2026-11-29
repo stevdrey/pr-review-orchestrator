@@ -28,7 +28,7 @@ SET global_tokens = 100000, global_usd_micros = 1000000,
 WHERE singleton;
 ```
 
-Grant the runtime service role SELECT on `provider_budget_policy` and UPDATE on its `singleton` column for policy row locking. The column can only retain its fixed value. Grant SELECT and INSERT on both ledger tables and limit UPDATE to the reconciliation columns of `provider_usage_attempts`. Use a separate migration owner and reserve updates to quota columns and `cleared_through_report` for database administrators. Keep ledger access restricted. Account labels are deployment metadata and must exclude credentials.
+Grant the runtime service role SELECT on `provider_budget_policy` and UPDATE on its `singleton` column for policy row locking. The column can only retain its fixed value. Grant SELECT and INSERT on both ledger tables, INSERT on `provider_budget_denials`, and limit UPDATE to the reconciliation columns of `provider_usage_attempts`. Use a separate migration owner and reserve updates to quota columns and `cleared_through_report` for database administrators. Keep ledger access restricted. Account labels are deployment metadata and must exclude credentials.
 
 After an overage, investigate the affected provider bounds and reconcile in-flight attempts. Review reports marked `reconciliation_conflict` alongside the attempt's accepted charges to see the contradictory evidence. To clear reviewed incidents, take the policy row lock in an administrator transaction and advance `cleared_through_report` to their latest reviewed `report_sequence`. Overage reports above that sequence continue to block new admissions. Reports and measured charges remain in the ledger.
 

@@ -44,11 +44,13 @@ val postgresImage = providers.fileContents(composeFile).asText.map { compose ->
         ?: throw GradleException("compose.yaml must pin the postgres image by digest")
 }
 val decisionsSpikeCapture = layout.projectDirectory.file("docs/spikes/evidence/issue-29-decisions-2026-11-29.json")
+val reviewObservabilityDashboard = layout.projectDirectory.file("docs/development/review-observability-dashboard.sql")
 
 tasks.withType<Test> {
     useJUnitPlatform()
     inputs.file(composeFile)
     inputs.file(decisionsSpikeCapture).withPathSensitivity(PathSensitivity.RELATIVE)
+    inputs.file(reviewObservabilityDashboard).withPathSensitivity(PathSensitivity.RELATIVE)
     systemProperty("test.postgres.image", postgresImage.get())
 }
 
