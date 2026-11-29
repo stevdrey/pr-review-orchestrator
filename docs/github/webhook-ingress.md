@@ -33,7 +33,7 @@ All routes require one UUID `X-GitHub-Delivery`, one `X-GitHub-Event` and one va
 
 | Event | Accepted actions | Additional routing evidence |
 | --- | --- | --- |
-| `pull_request` | opened, ready_for_review, synchronize, reopened, closed, edited, converted_to_draft | Matching root/nested PR numbers and observed head SHA |
+| `pull_request` | opened, ready_for_review, synchronize, reopened, closed, edited, converted_to_draft | Matching root/nested PR numbers, observed head SHA, and optional draft flag and PR update time for operator alerts |
 | `pull_request_review` | submitted, edited, dismissed | PR number/head SHA; valid review ID required |
 | `pull_request_review_comment` | created, edited, deleted | PR number/head SHA; valid comment ID required |
 | `pull_request_review_thread` | resolved, unresolved | PR number/head SHA; nonblank string `thread.node_id` required (not numeric `thread.id`) |

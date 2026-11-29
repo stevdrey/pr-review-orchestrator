@@ -6,6 +6,17 @@ CREATE INDEX inbox_github_received_idx ON inbox_events (received_at) WHERE event
 CREATE INDEX inbox_open_review_assessment_idx ON inbox_events (installation_id, repository_id, pr_number, head_sha)
     WHERE event_type = 'sandbox_review_assessment' AND status IN ('PENDING', 'PROCESSING');
 
+-- Optional facts from the signed pull_request payload. Earlier deliveries retain action-only evidence.
+ALTER TABLE inbox_events
+    ADD COLUMN pr_draft boolean,
+    ADD COLUMN pr_updated_at timestamptz,
+    ADD CHECK ((pr_draft IS NULL AND pr_updated_at IS NULL)
+        OR (event_type = 'pull_request' AND event_action IS NOT NULL AND pr_number IS NOT NULL));
+CREATE INDEX inbox_pr_lifecycle_idx ON inbox_events (installation_id, repository_id, pr_number,
+    (COALESCE(pr_updated_at, received_at)) DESC, received_at DESC, id DESC)
+    WHERE event_type = 'pull_request'
+        AND event_action IN ('opened', 'closed', 'reopened', 'ready_for_review', 'converted_to_draft');
+
 ALTER TABLE review_requests
     ADD COLUMN request_trigger text CHECK (request_trigger IN
         ('PR_OPENED', 'PR_READY', 'PR_SYNCHRONIZE', 'PR_REOPENED', 'SANDBOX_OPERATOR', 'PLANNED_REREVIEW', 'COMMENT', 'REVIEW')),
@@ -130,6 +141,20 @@ CREATE VIEW operator_orphaned_reviews AS
         ORDER BY version DESC LIMIT 1
     ) p ON true
     LEFT JOIN LATERAL (
+        -- Lifecycle applies to the PR across head changes. Use accepted deliveries even if dispatch has not run.
+        SELECT CASE
+            WHEN e.event_action IN ('closed', 'converted_to_draft') THEN false
+            WHEN e.event_action = 'ready_for_review' THEN true
+            ELSE NOT COALESCE(e.pr_draft, false)
+        END AS reviewable
+        FROM inbox_events e
+        WHERE (e.installation_id, e.repository_id, e.pr_number) = (s.installation_id, s.repository_id, s.pr_number)
+            AND e.event_type = 'pull_request'
+            AND e.event_action IN ('opened', 'closed', 'reopened', 'ready_for_review', 'converted_to_draft')
+        ORDER BY COALESCE(e.pr_updated_at, e.received_at) DESC, e.received_at DESC, e.id DESC
+        LIMIT 1
+    ) lifecycle ON true
+    LEFT JOIN LATERAL (
         SELECT occurred_at FROM pr_review_transitions t
         WHERE (t.installation_id, t.repository_id, t.pr_number) = (s.installation_id, s.repository_id, s.pr_number)
             AND t.action IN ('MARK_READY', 'START_REVIEW', 'BASELINE_CLEAN', 'UPDATE_HEAD', 'CONFIRM_HEAD', 'RESUME')
@@ -147,6 +172,7 @@ CREATE VIEW operator_orphaned_reviews AS
             AND v.action IN ('UPDATE_HEAD', 'CONFIRM_HEAD')
     ) visit
     WHERE i.status = 'ACTIVE' AND m.enabled AND NOT COALESCE(p.held, false)
+        AND COALESCE(lifecycle.reviewable, true)
         AND (s.state IN ('WAITING_FOR_REVIEW', 'REVIEWING') OR (s.state = 'DEEP_REVIEW' AND s.deep_clean_sha IS NULL))
         AND COALESCE(t.occurred_at, s.created_at) <= statement_timestamp() - interval '1 hour'
         AND NOT EXISTS (

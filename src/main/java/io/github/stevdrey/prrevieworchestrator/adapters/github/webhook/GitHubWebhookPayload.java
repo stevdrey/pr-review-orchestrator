@@ -6,6 +6,9 @@ import io.github.stevdrey.prrevieworchestrator.domain.VerifiedDelivery;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
+import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.time.format.DateTimeParseException;
 import java.util.HexFormat;
 import java.util.Map;
 import java.util.Set;
@@ -52,6 +55,8 @@ final class GitHubWebhookPayload {
                 positiveId(root.path("repository").path("id")));
         Integer pr = null;
         String sha = null;
+        Boolean draft = null;
+        Instant updatedAt = null;
         if (type.startsWith("pull_request")) {
             JsonNode pull = root.path("pull_request");
             pr = number(pull.path("number"));
@@ -59,7 +64,12 @@ final class GitHubWebhookPayload {
             switch (type) {
                 // The event header is unsigned. Unlike review/comment payloads, PR events also
                 // carry a root number; require it to agree before accepting this route.
-                case "pull_request" -> require(number(root.path("number")) == pr);
+                case "pull_request" -> {
+                    require(number(root.path("number")) == pr);
+                    JsonNode draftNode = pull.path("draft");
+                    if (draftNode.isBoolean()) draft = draftNode.asBoolean();
+                    updatedAt = pullRequestUpdatedAt(pull.path("updated_at"));
+                }
                 case "pull_request_review" -> positiveId(root.path("review").path("id"));
                 case "pull_request_review_comment" -> positiveId(root.path("comment").path("id"));
                 case "pull_request_review_thread" -> {
@@ -81,7 +91,18 @@ final class GitHubWebhookPayload {
             sha = sha(check.path("head_sha"));
         }
         return new VerifiedDelivery(UUID.randomUUID(), deliveryId, type, action, scope, pr, sha,
-                hash(body), UUID.randomUUID(), clock.instant());
+                hash(body), UUID.randomUUID(), clock.instant(), draft, updatedAt);
+    }
+
+    private static Instant pullRequestUpdatedAt(JsonNode value) {
+        if (!value.isString()) return null;
+        try {
+            var parsed = OffsetDateTime.parse(value.asText());
+            return parsed.getYear() > 0 && parsed.getYear() <= 9999 ? parsed.toInstant() : null;
+        } catch (DateTimeParseException ignored) {
+            // This optional observation is for operator alerts only.
+            return null;
+        }
     }
 
     private static long positiveId(JsonNode node) {

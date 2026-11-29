@@ -110,6 +110,64 @@ class GitHubWebhookIntegrationTest {
     }
 
     @Test
+    void orphanAlertFollowsSignedCloseDraftAndReopenObservations() throws Exception {
+        jdbc.update("""
+                INSERT INTO pr_review_states (installation_id, repository_id, pr_number, head_sha, state, created_at)
+                VALUES (101, 1001, 7, ?, 'WAITING_FOR_REVIEW', now() - interval '2 hours')
+                """, HEAD);
+        assertEquals(1, orphanAlerts());
+
+        // Closing a PR suppresses its alert even if the local review state tracks an older head.
+        String close = sendLifecycle("closed", "b".repeat(40), false, "2026-11-28T10:01:00Z");
+        jdbc.update("UPDATE inbox_events SET status = 'PROCESSED', processed_at = now() WHERE delivery_id = ?", close);
+        assertEquals(0, orphanAlerts());
+
+        sendLifecycle("reopened", HEAD, false, "2026-11-28T10:02:00Z");
+        assertEquals(1, orphanAlerts());
+        sendLifecycle("closed", HEAD, false, "2026-11-28T10:00:00Z");
+        assertEquals(1, orphanAlerts(), "an older close delivered late must not undo the reopen");
+
+        sendLifecycle("converted_to_draft", HEAD, true, "2026-11-28T10:03:00Z");
+        assertEquals(0, orphanAlerts());
+        sendLifecycle("closed", HEAD, true, "2026-11-28T10:04:00Z");
+        sendLifecycle("reopened", HEAD, true, "2026-11-28T10:05:00Z");
+        assertEquals(0, orphanAlerts(), "a reopened draft still cannot be reviewed");
+
+        sendLifecycle("ready_for_review", HEAD, false, "2026-11-28T10:06:00Z");
+        assertEquals(1, orphanAlerts());
+        assertEquals("WAITING_FOR_REVIEW", jdbc.queryForObject("SELECT state FROM pr_review_states", String.class));
+    }
+
+    @Test
+    void orphanAlertFallsBackToAcceptedLifecycleOrderWhenProviderMetadataIsAbsent() throws Exception {
+        jdbc.update("""
+                INSERT INTO pr_review_states (installation_id, repository_id, pr_number, head_sha, state, created_at)
+                VALUES (101, 1001, 7, ?, 'WAITING_FOR_REVIEW', now() - interval '2 hours')
+                """, HEAD);
+        assertEquals(202, send("pull_request", UUID.randomUUID().toString(), pullRequest("converted_to_draft", HEAD)).statusCode());
+        assertEquals(0, orphanAlerts());
+        assertEquals(202, send("pull_request", UUID.randomUUID().toString(), pullRequest("ready_for_review", HEAD)).statusCode());
+        assertEquals(1, orphanAlerts());
+    }
+
+    private int orphanAlerts() {
+        return jdbc.queryForObject("""
+                SELECT count(*) FROM operator_review_alerts
+                WHERE alert = 'ORPHANED_REVIEW' AND installation_id = 101 AND repository_id = 1001 AND pr_number = 7
+                """, Integer.class);
+    }
+
+    private String sendLifecycle(String action, String head, boolean draft, String updatedAt) throws Exception {
+        String delivery = UUID.randomUUID().toString();
+        byte[] body = """
+                {"action":"%s","number":7,"installation":{"id":101},"repository":{"id":1001},
+                 "pull_request":{"number":7,"head":{"sha":"%s"},"draft":%b,"updated_at":"%s"}}
+                """.formatted(action, head, draft, updatedAt).getBytes(StandardCharsets.UTF_8);
+        assertEquals(202, send("pull_request", delivery, body).statusCode());
+        return delivery;
+    }
+
+    @Test
     void missingMalformedAndTamperedSignaturesNeverReachParsingOrInbox() throws Exception {
         byte[] invalidJson = "{ malformed private-fixture-data".getBytes(StandardCharsets.UTF_8);
         for (String signature : new String[] {"", "sha1=abc", "sha256=xyz", "sha256=" + "0".repeat(64)}) {

@@ -35,11 +35,12 @@ public class JdbcDeliveryInbox implements DeliveryInbox {
             precondition.run();
             int inserted = jdbc.update("""
                     INSERT INTO inbox_events (id, delivery_id, event_type, event_action, installation_id,
-                        repository_id, pr_number, head_sha, payload_sha256, correlation_id, verified_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING
+                        repository_id, pr_number, head_sha, payload_sha256, correlation_id, verified_at, pr_draft, pr_updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING
                     """, event.id(), event.deliveryId(), event.eventType(), event.action(),
                     event.scope().installationId(), event.scope().repositoryId(), event.prNumber(),
-                    event.headSha(), event.payloadSha256(), event.correlationId(), Timestamp.from(event.verifiedAt()));
+                    event.headSha(), event.payloadSha256(), event.correlationId(), Timestamp.from(event.verifiedAt()),
+                    event.prDraft(), event.prUpdatedAt() == null ? null : Timestamp.from(event.prUpdatedAt()));
             if (inserted == 1) {
                 return new Receipt(false, event.correlationId());
             }
