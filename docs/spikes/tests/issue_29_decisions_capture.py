@@ -160,18 +160,20 @@ def capture(directory, requests, key, usd_budget, token_budget, send=post):
         start = time.monotonic_ns()
         response, stop = send(encode(case["request"]), key)
         elapsed = (time.monotonic_ns() - start) / 1_000_000
-        result["cases"][case["id"]] = {
+        if not stop:
+            usage = response["usage"]
+            if not {"input_tokens", "output_tokens"} <= usage.keys():
+                stop = "usage_unavailable"
+            elif usage["input_tokens"] + usage["output_tokens"] > TOKENS_PER_CALL:
+                stop = "usage_exceeds_reservation"
+        attempt = {
             "requestSha256": case["requestSha256"], "elapsedMs": elapsed, "response": response,
         }
+        if stop:
+            attempt["failure"] = stop
+        result["cases"][case["id"]] = attempt
         save(directory, "captures.json", result)
         if stop:
-            break
-        usage = response["usage"]
-        if not {"input_tokens", "output_tokens"} <= usage.keys():
-            stop = "usage_unavailable"
-            break
-        if usage["input_tokens"] + usage["output_tokens"] > TOKENS_PER_CALL:
-            stop = "usage_exceeds_reservation"
             break
     summary = {
         "finishedAtUtc": datetime.now(timezone.utc).isoformat(),

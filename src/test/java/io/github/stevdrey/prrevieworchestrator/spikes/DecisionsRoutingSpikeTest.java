@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.*;
 import io.github.stevdrey.prrevieworchestrator.spikes.DecisionsRoutingSpike.Capture;
 import io.github.stevdrey.prrevieworchestrator.spikes.DecisionsRoutingSpike.Captures;
 import java.math.BigDecimal;
+import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
 import tools.jackson.databind.json.JsonMapper;
@@ -41,7 +42,7 @@ class DecisionsRoutingSpikeTest {
         var requests = spike.requests(fixtures);
         var first = requests.get(0); // c02 is a genuine actionable finding.
         var capture = new Capture(first.path("requestSha256").asString(), new BigDecimal("25.5"),
-                json.readTree(response("INFORMATIONAL", "0.92")));
+                json.readTree(response("INFORMATIONAL", "0.92")), null);
         String firstId = first.path("id").asString();
         var partial = new Captures(Map.of(firstId, capture), BigDecimal.ZERO);
         var report = spike.report(fixtures, partial);
@@ -57,6 +58,29 @@ class DecisionsRoutingSpikeTest {
         var oneFixture = fixtures.stream().filter(fixture -> fixture.id().equals(firstId)).toList();
         var complete = new Captures(Map.of(firstId, capture), new BigDecimal("0.0000092"));
         assertEquals(0.0000092, spike.report(oneFixture, complete).at("/provider/observedBilledUsd").doubleValue());
+    }
+
+    @Test
+    void replayKeepsHumanRouteAndLatencyForFailedCapturesIncludingLegacyCaptures() throws Exception {
+        var fixtures = spike.fixtures().stream().filter(fixture -> fixture.id().equals("c14")).toList();
+        String digest = spike.requests(fixtures).get(0).path("requestSha256").asString();
+        String decision = response("INFORMATIONAL", "0.86");
+        var missing = new Capture(digest, new BigDecimal("25.5"), json.readTree(decision.replace(
+                "{\"input_tokens\":92,\"output_tokens\":0}", "{}")), null);
+        var excess = new Capture(digest, new BigDecimal("42.5"), json.readTree(decision.replace(
+                "\"input_tokens\":92", "\"input_tokens\":1200001")), null);
+        var failed = new Capture(digest, new BigDecimal("58.5"), json.readTree(decision), "response_unavailable");
+
+        for (Capture capture : List.of(missing, excess, failed)) {
+            var report = spike.report(fixtures, new Captures(Map.of("c14", capture), null));
+            assertEquals(1, report.at("/assisted/COMMENT/actualByExpected/NEEDS_HUMAN/NEEDS_HUMAN").intValue());
+            assertEquals(0, report.at("/assisted/COMMENT/actualByExpected/NEEDS_HUMAN/INFORMATIONAL").intValue());
+            assertEquals(1, report.at("/provider/latency/samples").intValue());
+            assertEquals(capture.elapsedMs(), report.at("/provider/latency/p95Ms").decimalValue());
+        }
+        var excessReport = spike.report(fixtures, new Captures(Map.of("c14", excess), null));
+        assertEquals(1, excessReport.at("/provider/usageReports").intValue());
+        assertEquals(1_200_001, excessReport.at("/provider/reportedInputTokens").longValue());
     }
 
     @Test
@@ -81,7 +105,7 @@ class DecisionsRoutingSpikeTest {
     @Test
     void rejectsCapturesForUnknownSkippedOrChangedRequests() throws Exception {
         var fixtures = spike.fixtures();
-        var unmatched = new Capture("f".repeat(64), BigDecimal.ONE, null);
+        var unmatched = new Capture("f".repeat(64), BigDecimal.ONE, null, null);
         for (String id : new String[] {"z99", "c01", "c02"}) {
             assertThrows(IllegalArgumentException.class,
                     () -> spike.report(fixtures, new Captures(Map.of(id, unmatched), null)));

@@ -26,14 +26,15 @@ The first command needs no API credentials or database. The second exports a JSO
     "c02": {
       "requestSha256": "<requestSha256 from requests.json>",
       "elapsedMs": 125.3,
-      "response": null
+      "response": null,
+      "failure": "response_unavailable"
     }
   },
   "observedBilledUsd": null
 }
 ```
 
-For an authorized provider run, record client wall-clock time for each attempted request and retain its Decisions response object. A failed attempt with an unavailable response uses `null`. Match the exact exported request and preserve the ID and digest. Capture one attempt per case so the coverage count and latency sample remain comparable. Keep failed attempts in the latency sample. The evaluator reports provider usage totals over responses with both token counts and a count of those responses. It reports billed USD only when every eligible case was captured and the isolated run's reconciled charge was supplied. Missing billing stays unknown. Follow the provider's [Decisions request and response contract](https://developers.openai.com/api/reference/resources/decisions/methods/create) and [usage reporting and pricing information](https://developers.openai.com/api/docs/guides/decisions#monitor-usage).
+For an authorized provider run, record client wall-clock time for each attempted request and retain its Decisions response object. Use `null` when the response is unavailable and include a `failure` reason for a failed attempt. Match the exact exported request and preserve the ID and digest. Capture one attempt per case so the coverage count and latency sample remain comparable. Failed attempts contribute latency and any reported token counts, and their route stays `NEEDS_HUMAN`. The evaluator also preserves `NEEDS_HUMAN` for captures that predate the `failure` field if token counts are missing or exceed the per-attempt reservation. It reports billed USD only when every eligible case was captured and the isolated run's reconciled charge was supplied. Missing billing stays unknown. Follow the provider's [Decisions request and response contract](https://developers.openai.com/api/reference/resources/decisions/methods/create) and [usage reporting and pricing information](https://developers.openai.com/api/docs/guides/decisions#monitor-usage).
 
 ## Capture a provider run
 
@@ -117,7 +118,7 @@ To reproduce the assisted results and the reconciled cost from the checked-in ev
 
 ## Verification
 
-Verification used `./gradlew clean build --offline` with disposable PostgreSQL. It passed all 468 tests. Request export and CLI replay passed with a synthetic failed-attempt capture. The capture tool independently verified all 22 exported request digests. The redacted capture reproduced the assisted matrices, provider latency and usage exactly. The 18 Python spike tests passed, including six tests for the Decisions capture tool. Inspection of the application JAR confirmed it contains neither the evaluator nor its corpus.
+Verification used `./gradlew clean build --offline` with disposable PostgreSQL. It passed all 469 tests. Request export and CLI replay passed with synthetic captures covering an explicit failure, missing usage, and usage above the reservation. All three failed attempts kept their latency and `NEEDS_HUMAN`. The capture tool independently verified all 22 exported request digests. The redacted capture reproduced the assisted matrices, provider latency, usage, and reconciled cost exactly. The 18 Python spike tests passed, including six tests for the Decisions capture tool. Inspection of the application JAR confirmed it contains neither the evaluator nor its corpus.
 
 ## Application boundary
 

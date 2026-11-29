@@ -33,6 +33,8 @@ public final class DecisionsRoutingSpike {
     private static final String MODEL = "gpt-6-luna";
     private static final String QUESTION = "advisory_route";
     private static final double MIN_CONFIDENCE = 0.80;
+    // The original capture tool used this reservation even before it recorded per-case failures.
+    private static final long MAX_TOKENS_PER_ATTEMPT = 1_200_000;
 
     private static final String HEAD = "a".repeat(40);
     private static final PullRequestId PR = new PullRequestId(new RepositoryScope(1, 2), 3);
@@ -74,7 +76,7 @@ public final class DecisionsRoutingSpike {
         }
     }
 
-    record Capture(String requestSha256, BigDecimal elapsedMs, JsonNode response) {
+    record Capture(String requestSha256, BigDecimal elapsedMs, JsonNode response, String failure) {
         Capture {
             if (requestSha256 == null || !requestSha256.matches("[a-f0-9]{64}")
                     || elapsedMs == null || elapsedMs.signum() < 0) {
@@ -223,9 +225,12 @@ public final class DecisionsRoutingSpike {
                                 usageReports++;
                                 inputTokens += input.intValue();
                                 outputTokens += output.intValue();
+                                if (capture.failure() == null
+                                        && input.longValue() + output.longValue() <= MAX_TOKENS_PER_ATTEMPT) {
+                                    recommendation = advisory(kind, capture.response());
+                                }
                             }
                         }
-                        recommendation = advisory(kind, capture.response());
                     }
                 }
                 assistedMetrics.record(fixture.expected(), recommendation);

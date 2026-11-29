@@ -44,12 +44,13 @@ class DecisionsCaptureTest(unittest.TestCase):
         self.assertEqual(encode(self.requests[0]["request"]), send.call_args_list[0].args[0])
         captures = json.loads((self.directory / "captures.json").read_text())
         self.assertEqual({"c01", "c02"}, captures["cases"].keys())
+        self.assertTrue(all("failure" not in attempt for attempt in captures["cases"].values()))
         self.assertIsNone(captures["observedBilledUsd"])
         with self.assertRaises(FileExistsError):
             self.run_capture(send)
         self.assertEqual(2, send.call_count)
 
-    def test_error_or_missing_usage_halts_without_retry_and_preserves_attempt(self):
+    def test_failure_halts_without_retry_and_preserves_attempt_status_and_latency(self):
         for response, outcome in [
             ((None, "http_403"), "http_403"),
             (({"usage": {}}, None), "usage_unavailable"),
@@ -64,7 +65,10 @@ class DecisionsCaptureTest(unittest.TestCase):
                 self.assertEqual(1, summary["attempts"])
                 send.assert_called_once()
                 captures = json.loads((self.directory / "captures.json").read_text())
-                self.assertEqual(response[0], captures["cases"]["c01"]["response"])
+                attempt = captures["cases"]["c01"]
+                self.assertEqual(response[0], attempt["response"])
+                self.assertEqual(outcome, attempt["failure"])
+                self.assertGreaterEqual(attempt["elapsedMs"], 0)
 
     def test_transport_posts_once_to_openai_and_follows_no_redirect(self):
         with patch("issue_29_decisions_capture.http.client.HTTPSConnection") as client:
