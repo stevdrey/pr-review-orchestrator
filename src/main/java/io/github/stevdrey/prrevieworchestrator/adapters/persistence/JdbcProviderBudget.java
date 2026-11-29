@@ -86,7 +86,7 @@ public final class JdbcProviderBudget implements ProviderBudget {
             if (stored.outcome() != null && stored.outcome().terminal()) {
                 // A stale partial snapshot may arrive after settlement. Record it without changing balances.
                 if (report.outcome() != Outcome.UNKNOWN || !covers(stored.usage(), report.usage())) {
-                    return recordConflictingOverage(attempt, stored.usage(), report);
+                    return recordConflict(attempt, stored.usage(), report);
                 }
                 insertReport(attempt, report, false, false);
                 return false;
@@ -96,20 +96,20 @@ public final class JdbcProviderBudget implements ProviderBudget {
             try {
                 usage = cumulativeUsage(stored.usage(), report);
             } catch (Failure inconsistent) {
-                return recordConflictingOverage(attempt, stored.usage(), report);
+                return recordConflict(attempt, stored.usage(), report);
             }
-            boolean exceedsBound = usage.knownTokens() > attempt.maxTokens()
-                    || usage.knownUsdMicros() > attempt.maxUsdMicros();
             long chargedTokens = usage.knownTokens();
             long chargedUsdMicros = usage.knownUsdMicros();
             if (report.outcome() == Outcome.UNKNOWN) {
                 chargedTokens = Math.max(chargedTokens, attempt.maxTokens());
                 chargedUsdMicros = Math.max(chargedUsdMicros, attempt.maxUsdMicros());
             } else if (report.outcome() == Outcome.NOT_SENT && (chargedTokens != 0 || chargedUsdMicros != 0)) {
-                throw new Failure(REPORT_CONFLICT);
+                return recordConflict(attempt, stored.usage(), report);
             }
 
-            insertReport(attempt, report, exceedsBound, false);
+            boolean overage = exceedsBound(attempt, usage)
+                    || addsCumulativeTokenOverage(attempt, stored.usage(), report.usage());
+            insertReport(attempt, report, overage, false);
             jdbc.update("""
                     UPDATE provider_usage_attempts
                     SET outcome = ?, input_tokens = ?, output_tokens = ?, usd_micros = ?,
@@ -119,7 +119,7 @@ public final class JdbcProviderBudget implements ProviderBudget {
                     chargedTokens, chargedUsdMicros, attempt.invocationId(), attempt.ordinal());
             return false;
         });
-        // An authenticated overage must survive the conflict returned to the caller.
+        // Commit the evidence and any accounting hold before returning the conflict.
         if (conflict) throw new Failure(REPORT_CONFLICT);
     }
 
@@ -132,21 +132,34 @@ public final class JdbcProviderBudget implements ProviderBudget {
         });
     }
 
-    private boolean recordConflictingOverage(Attempt attempt, Usage stored, Report report) {
+    private boolean recordConflict(Attempt attempt, Usage stored, Report report) {
         var observed = report.usage();
-        boolean addsTokenEvidence = !covers(stored.inputTokens(), observed.inputTokens())
-                || !covers(stored.outputTokens(), observed.outputTokens());
-        long input = Math.max(Objects.requireNonNullElse(stored.inputTokens(), 0L),
-                Objects.requireNonNullElse(observed.inputTokens(), 0L));
-        long output = Math.max(Objects.requireNonNullElse(stored.outputTokens(), 0L),
-                Objects.requireNonNullElse(observed.outputTokens(), 0L));
-        // Compare without summing the maxima, which can exceed the range of a single Usage.
-        if (observed.knownUsdMicros() > attempt.maxUsdMicros()
-                || observed.knownTokens() > attempt.maxTokens()
-                || (addsTokenEvidence && input > attempt.maxTokens() - output)) {
-            insertReport(attempt, report, true, true);
-        }
+        boolean overage = exceedsBound(attempt, observed) || addsCumulativeTokenOverage(attempt, stored, observed);
+        insertReport(attempt, report, overage, true);
         return true;
+    }
+
+    private boolean exceedsBound(Attempt attempt, Usage usage) {
+        return usage.knownTokens() > attempt.maxTokens() || usage.knownUsdMicros() > attempt.maxUsdMicros();
+    }
+
+    private boolean addsCumulativeTokenOverage(Attempt attempt, Usage stored, Usage observed) {
+        if (covers(stored.inputTokens(), observed.inputTokens())
+                && covers(stored.outputTokens(), observed.outputTokens())) return false;
+        // Accepted observations are already summarized by the attempt. Include rejected evidence under the policy lock.
+        var priorConflicts = jdbc.queryForObject("""
+                SELECT coalesce(max(input_tokens), 0) AS input_tokens,
+                    coalesce(max(output_tokens), 0) AS output_tokens
+                FROM provider_usage_reports
+                WHERE invocation_id = ? AND ordinal = ? AND reconciliation_conflict
+                """, (rs, row) -> new TokenMaxima(rs.getLong("input_tokens"), rs.getLong("output_tokens")),
+                attempt.invocationId(), attempt.ordinal());
+        long priorInput = Math.max(priorConflicts.input(), Objects.requireNonNullElse(stored.inputTokens(), 0L));
+        long priorOutput = Math.max(priorConflicts.output(), Objects.requireNonNullElse(stored.outputTokens(), 0L));
+        long input = Math.max(priorInput, Objects.requireNonNullElse(observed.inputTokens(), 0L));
+        long output = Math.max(priorOutput, Objects.requireNonNullElse(observed.outputTokens(), 0L));
+        // Compare without summing the maxima, which can exceed the range of a single Usage.
+        return (input > priorInput || output > priorOutput) && input > attempt.maxTokens() - output;
     }
 
     private void insertReport(Attempt attempt, Report report, boolean exceedsBound, boolean conflict) {
@@ -315,4 +328,5 @@ public final class JdbcProviderBudget implements ProviderBudget {
     private record Totals(Amount global, Amount installation, Amount repository, Amount pr) {}
     private record StoredAttempt(Attempt attempt, Outcome outcome, Usage usage) {}
     private record StoredReport(Report report, boolean conflict) {}
+    private record TokenMaxima(long input, long output) {}
 }
