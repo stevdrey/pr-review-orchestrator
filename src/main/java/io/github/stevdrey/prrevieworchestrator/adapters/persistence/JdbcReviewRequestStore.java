@@ -276,6 +276,8 @@ public final class JdbcReviewRequestStore implements ReviewRequestStore, DeepRev
         try {
             deepTransactions.executeWithoutResult(status -> {
                 try {
+                    // The HTTP exchange is idle from PostgreSQL's perspective. Keep the overall transaction deadline.
+                    jdbc.execute("SET LOCAL idle_in_transaction_session_timeout = 0");
                     PostgresDeadlines.apply(jdbc, DEEP_DEADLINE);
                     authorize.run();
                     PostgresLocks.lockPr(jdbc, pr);

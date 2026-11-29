@@ -20,6 +20,7 @@ import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.sql.SQLException;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
@@ -27,6 +28,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Properties;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
@@ -42,6 +44,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
@@ -71,6 +74,7 @@ class OpenAiDeepReviewIntegrationTest {
     private static final PostgreSQLContainer POSTGRES = new PostgreSQLContainer(DockerImageName.parse(
             Objects.requireNonNull(System.getProperty("test.postgres.image"))).asCompatibleSubstituteFor("postgres"));
 
+    private DriverManagerDataSource source;
     private JdbcTemplate jdbc;
     private DataSourceTransactionManager manager;
     private JdbcReviewStateStore states;
@@ -84,6 +88,8 @@ class OpenAiDeepReviewIntegrationTest {
     private String remoteBase;
     private Duration fencedApprovalDelay;
     private boolean approved;
+    private CountDownLatch postReceived;
+    private CountDownLatch releaseResponse;
     private final AtomicInteger checks = new AtomicInteger();
     private final AtomicInteger posts = new AtomicInteger();
     private final AtomicReference<String> submitted = new AtomicReference<>();
@@ -91,7 +97,7 @@ class OpenAiDeepReviewIntegrationTest {
 
     @BeforeEach
     void setup() throws Exception {
-        var source = new DriverManagerDataSource(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
+        source = new DriverManagerDataSource(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
         Flyway.configure().dataSource(source).load().migrate();
         jdbc = new JdbcTemplate(source);
         manager = new DataSourceTransactionManager(source);
@@ -111,6 +117,8 @@ class OpenAiDeepReviewIntegrationTest {
         approved = true;
         statusCode = 200;
         delay = Duration.ZERO;
+        postReceived = new CountDownLatch(1);
+        releaseResponse = new CountDownLatch(0);
         responseBody = output(HEAD, FINDING);
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/v1/responses", exchange -> {
@@ -118,6 +126,8 @@ class OpenAiDeepReviewIntegrationTest {
                 posts.incrementAndGet();
                 submitted.set(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
                 correlation.set(exchange.getRequestHeaders().getFirst("X-Client-Request-Id"));
+                postReceived.countDown();
+                if (!releaseResponse.await(10, TimeUnit.SECONDS)) return;
                 Thread.sleep(delay);
                 byte[] body = responseBody.getBytes(StandardCharsets.UTF_8);
                 exchange.sendResponseHeaders(statusCode, body.length);
@@ -463,6 +473,41 @@ class OpenAiDeepReviewIntegrationTest {
             assertEquals(COMPLETED, winner.get(5, TimeUnit.SECONDS).status());
         }
         assertEquals(1, posts.get());
+    }
+
+    @Test
+    void keepsDispatchLocksDuringAPostLongerThanTheSessionIdleTimeout() throws Exception {
+        var input = input(approveBaseline());
+        var session = new Properties();
+        session.setProperty("options", "-c idle_in_transaction_session_timeout=1000");
+        source.setConnectionProperties(session);
+        assertEquals("1s", jdbc.queryForObject("SHOW idle_in_transaction_session_timeout", String.class));
+        releaseResponse = new CountDownLatch(1);
+        var provider = provider(Duration.ofSeconds(10), () -> {});
+        var prLock = "review-pr:101:1001:7";
+        var policyLock = "review-policy:101:1001";
+        var tryLock = "SELECT pg_try_advisory_xact_lock(hashtextextended(?, 0))";
+
+        try (var threads = Executors.newVirtualThreadPerTaskExecutor()) {
+            var result = threads.submit(() -> provider.review(input));
+            try {
+                assertTrue(postReceived.await(5, TimeUnit.SECONDS));
+                Thread.sleep(Duration.ofSeconds(2));
+                assertFalse(jdbc.queryForObject(tryLock, Boolean.class, prLock));
+                assertFalse(jdbc.queryForObject(tryLock, Boolean.class, policyLock));
+                var blocked = assertThrows(DataAccessException.class, () -> jdbc.queryForObject("""
+                        SELECT 1 FROM installation_repositories
+                        WHERE installation_id = 101 AND repository_id = 1001 FOR UPDATE NOWAIT
+                        """, Integer.class));
+                assertEquals("55P03", assertInstanceOf(SQLException.class, blocked.getMostSpecificCause()).getSQLState());
+            } finally {
+                releaseResponse.countDown();
+            }
+            assertEquals(COMPLETED, result.get(5, TimeUnit.SECONDS).status());
+        }
+        assertTrue(jdbc.queryForObject(tryLock, Boolean.class, prLock));
+        assertTrue(jdbc.queryForObject(tryLock, Boolean.class, policyLock));
+        assertEquals("SUCCEEDED", ledger("outcome", String.class));
     }
 
     private OpenAiDeepReview provider(Duration timeout, Runnable afterBudget) {
