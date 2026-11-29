@@ -51,7 +51,7 @@ The lifetime iteration cap counts retained reservations and outstanding or poten
 
 V21 leaves policy references empty on pre-upgrade work. A historical receipt or deduplication key remains valid. A historical unsent permit cannot authorize a new effect and is never assigned a policy retroactively. Before enabling a review worker after rollout, provision the scoped grant and explicitly publish policy. To roll the binary back, stop review writers and dispatch, retain V21 and the audit data, and keep automation disabled on the older binary.
 
-The local PostgreSQL suites cover concurrent operator edits, unauthorized roles and actors, immutable policy references, replay, quiet hours, denied sends, queue pause/resume and policy propagation through the planned Codex flow. GitHub/Codex integration tests use local fixtures. Live Codex entitlement and accounting, native MCP review dispatch and approval for additional providers remain unsupported by this feature. General usage-ledger and budget enforcement work is tracked in [issue #28](https://github.com/stevdrey/pr-review-orchestrator/issues/28).
+The local PostgreSQL suites cover concurrent operator edits, unauthorized roles and actors, immutable policy references, replay, quiet hours, denied sends, queue pause/resume and policy propagation through the planned Codex flow. GitHub/Codex integration tests use local fixtures. Live Codex entitlement and accounting, native MCP review dispatch and approval for additional providers remain unsupported by this feature. The [provider usage ledger](provider-usage-budget.md) provides a separate financial budget gate for metered adapters.
 
 ### Latest implementation verification
 

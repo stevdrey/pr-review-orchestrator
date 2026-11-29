@@ -30,6 +30,8 @@ Issue #26 adds [private MCP tools](development/mcp-tools.md) for redacted PR sta
 
 Issue #27 adds [versioned repository review policy and local operator controls](development/repository-review-policy.md). Review requests default to disabled for unconfigured repositories. An authorized operator can publish, pause and resume policy while existing commands retain their original version.
 
+Issue #28 adds [provider usage accounting and daily hard caps](development/provider-usage-budget.md). A shared PostgreSQL budget reserves tokens and USD before each metered attempt, records partial or terminal usage, and fences replays. Live provider accounting and Codex billing attribution still require verified adapter capabilities.
+
 | Phase | Priority | Outcome | Exit condition |
 | --- | --- | --- | --- |
 | [EPIC 1](https://github.com/stevdrey/pr-review-orchestrator/issues/1) — Foundations & GitHub App | P0 | Java 27 / Spring Boot skeleton, Postgres/Flyway, verified GitHub webhooks, durable event inbox | Replay and unauthorized events do not cause duplicate/unauthorized actions |

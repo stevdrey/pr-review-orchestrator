@@ -38,6 +38,8 @@ The [author notification outbox and GitHub adapter](../development/author-notifi
 
 Record model, account/organization, usage and pricing effective date. Account-specific ChatGPT credits, model availability or billing should never be hardcoded. AI classification of comments is advisory; hard policy remains deterministic.
 
+Use the [internal metered dispatch service](../development/provider-usage-budget.md) for billable calls once the adapter can enforce a provider-specific bound and authenticate usage for each attempt. It shares PostgreSQL quotas across adapters and supports exact-attempt reconciliation after errors or deferred billing. No OpenAI, Anthropic or verified Codex billing adapter is registered by this service.
+
 ## Durable worker adapter contracts
 
 Issue #13 supplies provider-neutral `EventPlanner`, `CommandGateway` and `WorkQueue` ports. Approved planners return bounded metadata-only intents; command gateways explicitly support registered actions and reconcile authoritative PR head/remote command-key evidence before writes. Unknown outcomes remain reconciliation-only. No live command adapters are supplied; default-disabled activation fails without approved beans. See [transaction, deadline, policy and idempotency requirements](../development/durable-dispatch.md).

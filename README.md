@@ -71,6 +71,7 @@ The bootstrap contains PostgreSQL/Flyway schema, database integration tests and 
 - [Conservative review outcomes and completion trust contract](docs/development/review-outcomes.md)
 - [Fix correlation and durable re-review eligibility](docs/development/fix-correlation.md)
 - [Repository review policy and local operator controls](docs/development/repository-review-policy.md)
+- [Provider usage accounting, hard caps and reconciliation](docs/development/provider-usage-budget.md)
 - [CI reconciliation, iteration limits and human intervention](docs/development/ci-and-iteration-policy.md)
 - [Durable re-review planning from synchronize events](docs/development/synchronize-review-planning.md)
 - [Opt-in GitHub PR author notifications](docs/development/author-notifications.md)
@@ -86,6 +87,6 @@ The bootstrap contains PostgreSQL/Flyway schema, database integration tests and 
 
 ## Cost and license
 
-Provider usage may be charged separately from ChatGPT subscriptions or credits. Any budget settings are proposals until actual metrics and account entitlements are validated. Licensed under [AGPL-3.0-or-later](LICENSE), allowing commercial use, including SaaS, with AGPL conditions.
+Provider usage may be charged separately from ChatGPT subscriptions or credits. The internal metering path requires explicit quotas and verified account-specific prices, usage and per-call bounds. Licensed under [AGPL-3.0-or-later](LICENSE), allowing commercial use, including SaaS, with AGPL conditions.
 
 This project is not endorsed by GitHub, OpenAI or Anthropic.
