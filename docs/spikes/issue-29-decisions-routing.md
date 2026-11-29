@@ -36,6 +36,8 @@ The first command needs no API credentials or database. The second exports a JSO
 
 For an authorized provider run, record client wall-clock time for each attempted request and retain its Decisions response object. Use `null` when the response is unavailable and include a `failure` reason for a failed attempt. Match the exact exported request and preserve the ID and digest. Capture one attempt per case so the coverage count and latency sample remain comparable. Failed attempts contribute latency and any reported token counts, and their route stays `NEEDS_HUMAN`. The evaluator also preserves `NEEDS_HUMAN` for captures that predate the `failure` field if token counts are missing or exceed the per-attempt reservation. It reports billed USD only when every eligible case was captured and the isolated run's reconciled charge was supplied. Missing billing stays unknown. Follow the provider's [Decisions request and response contract](https://developers.openai.com/api/reference/resources/decisions/methods/create) and [usage reporting and pricing information](https://developers.openai.com/api/docs/guides/decisions#monitor-usage).
 
+The evaluator totals valid input and output counts independently. Use `capturedAttempts` as the coverage denominator. `usageReports` counts attempts with both dimensions, `partialUsageReports` counts attempts with exactly one, and `inputUsageReports` and `outputUsageReports` show coverage per dimension. A reported zero counts toward coverage. Both dimensions are required before replay can use an otherwise valid recommendation.
+
 ## Capture a provider run
 
 Use a dedicated project key for the authorized experiment and keep it in an owner-only file outside the checkout. The standalone [capture tool](tests/issue_29_decisions_capture.py) regenerates the synthetic requests from the evaluator, checks their digests, and reserves the full run before sending anything. Its only destination is `https://api.openai.com/v1/decisions`. The example uses the USD 20 approved for this experiment:
@@ -118,7 +120,7 @@ To reproduce the assisted results and the reconciled cost from the checked-in ev
 
 ## Verification
 
-Verification used `./gradlew clean build --offline` with disposable PostgreSQL. It passed all 469 tests. Request export and CLI replay passed with synthetic captures covering an explicit failure, missing usage, and usage above the reservation. All three failed attempts kept their latency and `NEEDS_HUMAN`. The capture tool independently verified all 22 exported request digests. The redacted capture reproduced the assisted matrices, provider latency, usage, and reconciled cost exactly. The 18 Python spike tests passed, including six tests for the Decisions capture tool. Inspection of the application JAR confirmed it contains neither the evaluator nor its corpus.
+Verification used `./gradlew clean build --offline` with disposable PostgreSQL. It passed all 473 Java tests, including a regression for partial input or output usage and an offline replay of the checked-in capture. The replay preserved the assisted results, provider latency, all 22 complete usage reports, and reconciled cost. The command `python3 -B -m unittest discover -s docs/spikes/tests -p 'test_issue_*.py'` passed all 21 Python spike tests, including nine for the Decisions capture tool. CI runs the replay through the Gradle test suite and runs the Python tests with mocked provider calls or loopback fixtures. Inspection of the application JAR confirmed it contains neither the evaluator nor its corpus.
 
 ## Application boundary
 

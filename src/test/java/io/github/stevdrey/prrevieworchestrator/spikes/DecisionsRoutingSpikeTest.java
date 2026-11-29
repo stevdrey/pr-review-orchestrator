@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.*;
 import io.github.stevdrey.prrevieworchestrator.spikes.DecisionsRoutingSpike.Capture;
 import io.github.stevdrey.prrevieworchestrator.spikes.DecisionsRoutingSpike.Captures;
 import java.math.BigDecimal;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
@@ -93,6 +94,54 @@ class DecisionsRoutingSpikeTest {
         assertEquals(1, report.at("/assisted/COMMENT/actualByExpected/NEEDS_HUMAN/NEEDS_HUMAN").intValue());
         assertEquals(1, report.at("/provider/usageReports").intValue());
         assertEquals(92, report.at("/provider/reportedInputTokens").longValue());
+    }
+
+    @Test
+    void reportsPartialUsageWithoutApplyingTheCapturedRoute() throws Exception {
+        var fixtures = spike.fixtures().stream().filter(fixture -> fixture.id().equals("c14")).toList();
+        String digest = spike.requests(fixtures).get(0).path("requestSha256").asString();
+        String decision = response("INFORMATIONAL", "0.86");
+        var inputOnly = new Capture(digest, new BigDecimal("25.5"), json.readTree(decision.replace(
+                "{\"input_tokens\":92,\"output_tokens\":0}", "{\"input_tokens\":92}")), "usage_unavailable");
+        var outputOnly = new Capture(digest, new BigDecimal("42.5"), json.readTree(decision.replace(
+                "{\"input_tokens\":92,\"output_tokens\":0}", "{\"output_tokens\":12}")), null);
+        var inputReplay = spike.report(fixtures, new Captures(Map.of("c14", inputOnly), null));
+        var outputReplay = spike.report(fixtures, new Captures(Map.of("c14", outputOnly), null));
+
+        assertEquals(92, inputReplay.at("/provider/reportedInputTokens").longValue());
+        assertEquals(12, outputReplay.at("/provider/reportedOutputTokens").longValue());
+        for (var report : List.of(inputReplay, outputReplay)) {
+            assertEquals(1, report.at("/assisted/COMMENT/actualByExpected/NEEDS_HUMAN/NEEDS_HUMAN").intValue());
+            assertEquals(1, report.at("/provider/latency/samples").intValue());
+            assertEquals(0, report.at("/provider/usageReports").intValue());
+            assertEquals(1, report.at("/provider/partialUsageReports").intValue());
+        }
+        assertEquals(0, inputReplay.at("/provider/reportedOutputTokens").longValue());
+        assertEquals(1, inputReplay.at("/provider/inputUsageReports").intValue());
+        assertEquals(0, inputReplay.at("/provider/outputUsageReports").intValue());
+        assertEquals(0, outputReplay.at("/provider/reportedInputTokens").longValue());
+        assertEquals(0, outputReplay.at("/provider/inputUsageReports").intValue());
+        assertEquals(1, outputReplay.at("/provider/outputUsageReports").intValue());
+    }
+
+    @Test
+    void replaysTheCheckedInCaptureWithCompleteUsage() throws Exception {
+        var path = Path.of("docs/spikes/evidence/issue-29-decisions-2026-11-29.json");
+        var report = spike.report(spike.fixtures(), json.readValue(path.toFile(), Captures.class));
+        var provider = report.path("provider");
+
+        assertEquals(6, report.at("/assisted/COMMENT/needsHuman").intValue());
+        assertEquals(5, report.at("/assisted/NEXT_ACTION/needsHuman").intValue());
+        assertEquals(1, report.at("/assisted/COMMENT/actualByExpected/NEEDS_HUMAN/INFORMATIONAL").intValue());
+        assertEquals(22, provider.path("capturedAttempts").intValue());
+        assertEquals(22, provider.path("usageReports").intValue());
+        assertEquals(22, provider.path("inputUsageReports").intValue());
+        assertEquals(22, provider.path("outputUsageReports").intValue());
+        assertEquals(0, provider.path("partialUsageReports").intValue());
+        assertEquals(4_338, provider.path("reportedInputTokens").longValue());
+        assertEquals(0, provider.path("reportedOutputTokens").longValue());
+        assertEquals(new BigDecimal("409.937197"), provider.at("/latency/p95Ms").decimalValue());
+        assertEquals(new BigDecimal("0.0004338"), provider.path("observedBilledUsd").decimalValue());
     }
 
     @Test

@@ -200,6 +200,8 @@ public final class DecisionsRoutingSpike {
         var providerLatency = new ArrayList<BigDecimal>();
         int eligible = 0;
         int usageReports = 0;
+        int inputUsageReports = 0;
+        int outputUsageReports = 0;
         long inputTokens = 0;
         long outputTokens = 0;
         for (Kind kind : Kind.values()) {
@@ -227,10 +229,18 @@ public final class DecisionsRoutingSpike {
                             var usage = capture.response().path("usage");
                             var input = usage.path("input_tokens");
                             var output = usage.path("output_tokens");
-                            if (tokenCount(input) && tokenCount(output)) {
-                                usageReports++;
+                            boolean hasInputUsage = tokenCount(input);
+                            boolean hasOutputUsage = tokenCount(output);
+                            if (hasInputUsage) {
+                                inputUsageReports++;
                                 inputTokens += input.intValue();
+                            }
+                            if (hasOutputUsage) {
+                                outputUsageReports++;
                                 outputTokens += output.intValue();
+                            }
+                            if (hasInputUsage && hasOutputUsage) {
+                                usageReports++;
                                 if (capture.failure() == null
                                         && input.longValue() + output.longValue() <= MAX_TOKENS_PER_ATTEMPT) {
                                     recommendation = advisory(kind, capture.response());
@@ -253,7 +263,10 @@ public final class DecisionsRoutingSpike {
             provider.put("observedBilledUsd", BigDecimal.ZERO);
         } else {
             provider.set("latency", latency(providerLatency));
-            provider.put("usageReports", usageReports).put("reportedInputTokens", inputTokens)
+            int partialUsageReports = inputUsageReports + outputUsageReports - 2 * usageReports;
+            provider.put("usageReports", usageReports).put("partialUsageReports", partialUsageReports)
+                    .put("inputUsageReports", inputUsageReports).put("outputUsageReports", outputUsageReports)
+                    .put("reportedInputTokens", inputTokens)
                     .put("reportedOutputTokens", outputTokens);
             if (providerLatency.size() == eligible && captures.observedBilledUsd() != null) {
                 provider.put("observedBilledUsd", captures.observedBilledUsd());
