@@ -15,7 +15,9 @@ public final class DeepReview {
     public enum Change { ADDED, REMOVED, CONTEXT }
     public enum Status {
         COMPLETED, DUPLICATE, STALE, GUARD_DENIED, REFUSED, INCOMPLETE, RATE_LIMITED,
-        TIMED_OUT, PROVIDER_ERROR, INVALID_RESPONSE, USAGE_UNAVAILABLE, BOUND_EXCEEDED
+        TIMED_OUT, PROVIDER_ERROR, INVALID_RESPONSE, USAGE_UNAVAILABLE, BOUND_EXCEEDED,
+        /** The provider responded, but the result could not be fenced or committed. */
+        UNCONFIRMED
     }
 
     public record Location(String path, Side side, int line) {

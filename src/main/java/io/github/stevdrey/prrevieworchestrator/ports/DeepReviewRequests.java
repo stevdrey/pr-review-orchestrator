@@ -13,4 +13,7 @@ public interface DeepReviewRequests {
      * the POST. The effect window includes the bounded POST and any subsequent remote reads.
      */
     void sendDeepReview(DeepReview.Input input, UUID id, Runnable authorize, Duration effectWindow, Consumer<Runnable> effect);
+
+    /** False only when the request provably never reached the provider. */
+    boolean attempted(DeepReview.Input input, UUID id);
 }

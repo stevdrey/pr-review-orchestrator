@@ -271,8 +271,22 @@ public final class JdbcReviewRequestStore implements ReviewRequestStore, DeepRev
         requireIndependentDispatch();
         var request = deepRequest(input);
         var pr = request.pr();
+        // Durably consume the permit before the effect, so a later rollback cannot hide a POST.
+        transaction(() -> {
+            authorize.run();
+            PostgresLocks.lockPr(jdbc, pr);
+            requireDeepBaseline(input, requireCurrentVisit(request));
+            int claimed = jdbc.update("""
+                    UPDATE review_requests SET state = 'ATTEMPTED'
+                    WHERE id = ? AND request_key = ? AND request_trigger = 'APPROVED_DEEP_REVIEW'
+                      AND actor_id = ? AND state = 'RESERVED'
+                    """, id, request.key(), input.actorId());
+            if (claimed != 1) throw new ReviewRequestFailure(POLICY_DENIED);
+            return null;
+        });
         long deadline = System.nanoTime() + DEEP_DEADLINE.toNanos();
         long requiredNanos = effectWindow.plus(DEEP_COMMIT_MARGIN).toNanos();
+        var guarded = new AtomicBoolean();
         try {
             deepTransactions.executeWithoutResult(status -> {
                 try {
@@ -282,12 +296,11 @@ public final class JdbcReviewRequestStore implements ReviewRequestStore, DeepRev
                     authorize.run();
                     PostgresLocks.lockPr(jdbc, pr);
                     requireDeepBaseline(input, requireCurrentVisit(request));
-                    int claimed = jdbc.update("""
-                            UPDATE review_requests SET state = 'ATTEMPTED'
-                            WHERE id = ? AND request_key = ? AND request_trigger = 'APPROVED_DEEP_REVIEW'
-                              AND actor_id = ? AND state = 'RESERVED'
-                            """, id, request.key(), input.actorId());
-                    if (claimed != 1) throw new ReviewRequestFailure(POLICY_DENIED);
+                    var requestStates = jdbc.query("SELECT state FROM review_requests WHERE id = ? AND request_key = ? FOR UPDATE",
+                            (rs, row) -> State.valueOf(rs.getString(1)), id, request.key());
+                    if (requestStates.size() != 1 || requestStates.getFirst() != State.ATTEMPTED) {
+                        throw new ReviewRequestFailure(OUTCOME_UNKNOWN);
+                    }
                     Runnable policy = sendPolicyCheck(request, id);
                     policy.run();
                     effect.accept(() -> {
@@ -295,13 +308,43 @@ public final class JdbcReviewRequestStore implements ReviewRequestStore, DeepRev
                         if (deadline - System.nanoTime() < requiredNanos) {
                             throw new ReviewRequestFailure(REMOTE_UNAVAILABLE);
                         }
+                        guarded.set(true); // The caller sends immediately after this guard returns.
                     });
                 } catch (RuntimeException failure) {
                     throw ReviewRequestFailure.sanitized(failure);
                 }
             });
         } catch (RuntimeException failure) {
-            throw ReviewRequestFailure.sanitized(failure);
+            var sanitized = ReviewRequestFailure.sanitized(failure);
+            // Only a failure before the final guard passed is provably unsent.
+            if (!guarded.get() && !(sanitized instanceof ReviewRequestFailure known && known.code() == OUTCOME_UNKNOWN)) {
+                markDeepNotSent(request, id);
+            }
+            throw sanitized;
+        }
+    }
+
+    @Override
+    public boolean attempted(DeepReview.Input input, UUID id) {
+        var request = deepRequest(input);
+        var found = transaction(() -> jdbc.query("""
+                SELECT state FROM review_requests
+                WHERE id = ? AND request_key = ? AND request_trigger = 'APPROVED_DEEP_REVIEW'
+                """, (rs, row) -> State.valueOf(rs.getString(1)), id, request.key()));
+        // RESERVED and NOT_SENT rows provably made no POST; anything else may have.
+        return found.size() != 1 || found.getFirst() != State.RESERVED && found.getFirst() != State.NOT_SENT;
+    }
+
+    /** Best effort: if this fails the row keeps its conservative ATTEMPTED state. */
+    private void markDeepNotSent(ReviewRequest request, UUID id) {
+        try {
+            transaction(() -> jdbc.update("""
+                    UPDATE review_requests SET state = 'NOT_SENT', completed_at = clock_timestamp()
+                    WHERE id = ? AND request_key = ? AND state = 'ATTEMPTED'
+                        AND request_trigger = 'APPROVED_DEEP_REVIEW'
+                    """, id, request.key()));
+        } catch (RuntimeException ignored) {
+            // Keep the original actionable failure.
         }
     }
 

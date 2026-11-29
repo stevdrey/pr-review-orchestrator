@@ -10,6 +10,7 @@ import io.github.stevdrey.prrevieworchestrator.adapters.persistence.*;
 import io.github.stevdrey.prrevieworchestrator.application.*;
 import io.github.stevdrey.prrevieworchestrator.domain.*;
 import io.github.stevdrey.prrevieworchestrator.domain.ReviewEvidence.*;
+import io.github.stevdrey.prrevieworchestrator.ports.CodexCompletionSource;
 import io.github.stevdrey.prrevieworchestrator.ports.DeepReviewAuthority;
 import io.github.stevdrey.prrevieworchestrator.ports.DeepReviewProvider;
 import io.github.stevdrey.prrevieworchestrator.ports.ProviderBudget;
@@ -88,6 +89,7 @@ class OpenAiDeepReviewIntegrationTest {
     private String remoteBase;
     private Duration fencedApprovalDelay;
     private boolean approved;
+    private boolean failReadAfterSend;
     private CountDownLatch postReceived;
     private CountDownLatch releaseResponse;
     private final AtomicInteger checks = new AtomicInteger();
@@ -280,6 +282,9 @@ class OpenAiDeepReviewIntegrationTest {
         assertEquals(GUARD_DENIED, provider.review(input).status());
         assertEquals("NOT_SENT", ledger("outcome", String.class));
         assertEquals(0L, ledger("charged_usd_micros", Long.class));
+        assertEquals("NOT_SENT", deepRequestState());
+        // A replay of a never-sent attempt is not a duplicate review.
+        assertEquals(GUARD_DENIED, provider.review(input).status());
         assertEquals(0, posts.get());
     }
 
@@ -348,6 +353,40 @@ class OpenAiDeepReviewIntegrationTest {
         assertEquals(List.of(), result.findings());
         assertEquals(1, posts.get());
         assertEquals("SUCCEEDED", ledger("outcome", String.class));
+        // The rolled-back fence cannot hide the POST.
+        assertEquals("ATTEMPTED", deepRequestState());
+        assertEquals(DUPLICATE, provider(Duration.ofSeconds(3), () -> {}).review(input).status());
+        assertEquals(1, posts.get());
+    }
+
+    @Test
+    void unavailableRevisionAfterSendReportsAnUnconfirmedResult() {
+        var input = input(approveBaseline());
+        failReadAfterSend = true;
+        var result = provider(Duration.ofSeconds(3), () -> {}).review(input);
+        assertEquals(UNCONFIRMED, result.status());
+        assertEquals(List.of(), result.findings());
+        assertEquals("resp_test", result.responseId());
+        assertEquals(1, posts.get());
+        assertEquals("SUCCEEDED", ledger("outcome", String.class));
+        assertEquals("ATTEMPTED", deepRequestState());
+    }
+
+    @Test
+    void oversizedSerializedPayloadRequiresHumanReviewBeforeAnyReservation() {
+        var state = approveBaseline();
+        var lines = new java.util.ArrayList<DeepReview.DiffLine>();
+        for (int i = 1; i <= 1500; i++) {
+            lines.add(new DeepReview.DiffLine(new DeepReview.Location("a", DeepReview.Side.RIGHT, i),
+                    DeepReview.Change.ADDED, "\u0001".repeat(30))); // 31 bytes/line; ~7x after double escaping
+        }
+        var input = new DeepReview.Input(PR, BASE, HEAD, state.version(), 0, 1, lines, "");
+        assertEquals(ReviewRequestFailure.Code.HUMAN_INTERVENTION_REQUIRED, assertThrows(ReviewRequestFailure.class,
+                () -> provider(Duration.ofSeconds(3), () -> {}).review(input)).code());
+        assertEquals(0, posts.get());
+        assertEquals(0, jdbc.queryForObject("SELECT count(*) FROM provider_usage_attempts", Integer.class));
+        assertEquals(0, jdbc.queryForObject(
+                "SELECT count(*) FROM review_requests WHERE request_trigger = 'APPROVED_DEEP_REVIEW'", Integer.class));
     }
 
     @ParameterizedTest
@@ -552,6 +591,9 @@ class OpenAiDeepReviewIntegrationTest {
             }
             @Override public Revision current(PullRequestId pr, Duration timeout) {
                 int reads = checks.incrementAndGet();
+                if (failReadAfterSend && reads == 2) {
+                    throw new ReviewRequestFailure(ReviewRequestFailure.Code.REMOTE_UNAVAILABLE);
+                }
                 return new Revision(pr, remoteBase, moveAfterSend && reads == 2 ? BASE : remoteHead, true, false);
             }
         };
@@ -578,14 +620,22 @@ class OpenAiDeepReviewIntegrationTest {
                 """, cycle, HEAD);
         var run = new ReviewOutcome.Run(PR, HEAD, "codex", ReviewOutcome.Stage.BASELINE, id, cycle, "github", "fixture-codex");
         var review = new Source("R1", Kind.REVIEW, "R1", null, null, run.reviewer(), HEAD, null,
-                "0".repeat(64), Instant.now(), "COMMENTED", null, null, null, null, null, Severity.UNKNOWN, Feedback.NONE);
+                "0".repeat(64), Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS), "COMMENTED", null, null, null, null, null, Severity.UNKNOWN, Feedback.NONE);
         var snapshot = new Snapshot(UUID.randomUUID(), cycle, PR, "github", HEAD, Instant.now(), List.of(review));
         new JdbcReviewEvidenceStore(jdbc, manager).ingest(snapshot, () -> {});
-        var completion = new ReviewOutcome.Completion(run, "R1", ReviewOutcome.Status.COMPLETED,
-                ReviewOutcome.Conclusion.NO_FINDINGS, null, reviewedBaseSha);
-        var outcomes = new AssessReviewOutcome(new JdbcReviewOutcomeStore(jdbc, states), authorization);
-        return outcomes.recordClean(new ReviewOutcome.Assessment(run, current.version(), completion, snapshot.id()),
-                UUID.randomUUID(), CLEAR);
+        var store = new JdbcReviewOutcomeStore(jdbc, states);
+        // A direct assessment cannot attest a base; only the configured completion source can.
+        var direct = new ReviewOutcome.Completion(run, "R1", ReviewOutcome.Status.COMPLETED,
+                ReviewOutcome.Conclusion.NO_FINDINGS, null, BASE);
+        assertThrows(IllegalArgumentException.class, () -> new AssessReviewOutcome(store, authorization).recordClean(
+                new ReviewOutcome.Assessment(run, current.version(), direct, snapshot.id()), UUID.randomUUID(), CLEAR));
+        var provenance = new ReviewOutcome.CodexProvenance(PR, 10, HEAD, ReviewOutcome.Stage.BASELINE,
+                "fixture-execution", "attempt-1", snapshot.capturedAt(), review.bodySha256(), review.updatedAt(),
+                reviewedBaseSha);
+        var attempt = new CodexCompletionSource.TerminalAttempt(provenance, "R1", run.reviewer(),
+                ReviewOutcome.Status.COMPLETED, ReviewOutcome.Conclusion.NO_FINDINGS);
+        var outcomes = new AssessReviewOutcome(store, authorization, Optional.of((pr, commentId) -> Optional.of(attempt)));
+        return outcomes.recordCodexClean(run, current.version(), snapshot.id(), UUID.randomUUID(), CLEAR);
     }
 
     private PullRequestReview step(PullRequestReview state, ReviewTransition.Action action) {
@@ -604,6 +654,11 @@ class OpenAiDeepReviewIntegrationTest {
                     repository_tokens = 2000000, pr_tokens = 2000000, global_usd_micros = 6000000,
                     installation_usd_micros = 6000000, repository_usd_micros = 6000000, pr_usd_micros = 6000000
                 """);
+    }
+
+    private String deepRequestState() {
+        return jdbc.queryForObject(
+                "SELECT state FROM review_requests WHERE request_trigger = 'APPROVED_DEEP_REVIEW'", String.class);
     }
 
     private <T> T ledger(String column, Class<T> type) {
