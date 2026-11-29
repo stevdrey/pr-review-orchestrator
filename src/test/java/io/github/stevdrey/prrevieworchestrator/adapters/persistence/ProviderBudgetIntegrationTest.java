@@ -19,6 +19,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
@@ -267,8 +269,9 @@ class ProviderBudgetIntegrationTest {
         assertEquals(45L, total("charged_usd_micros"));
         denies(ACCOUNTING_HOLD, () -> budget().reserveForDispatch(attempt(OTHER_INSTALLATION, 1, "model-b", 1, 1)));
 
-        denies(REPORT_CONFLICT, () -> budget().reconcile(attempt,
-                report(Outcome.SUCCEEDED, Reason.COMPLETED, 15L, 10L, 45L)));
+        var regressive = report(Outcome.SUCCEEDED, Reason.COMPLETED, 15L, 10L, 45L);
+        denies(REPORT_CONFLICT, () -> budget().reconcile(attempt, regressive));
+        assertRecordedConflict(regressive);
         budget().reconcile(attempt, report(Outcome.SUCCEEDED, Reason.COMPLETED, 20L, 10L, 45L));
         assertEquals(30L, total("charged_tokens"));
         assertEquals(45L, total("charged_usd_micros"));
@@ -276,10 +279,77 @@ class ProviderBudgetIntegrationTest {
         // A stale partial after settlement is recorded without changing balances; a larger one conflicts.
         budget().reconcile(attempt, report(Outcome.UNKNOWN, Reason.TIMEOUT, 15L, null, null));
         denies(REPORT_CONFLICT, () -> budget().reconcile(attempt, report(Outcome.UNKNOWN, Reason.TIMEOUT, 21L, null, null)));
-        assertEquals(4, count("provider_usage_reports"));
+        assertEquals(5, count("provider_usage_reports"));
         assertEquals(30L, total("charged_tokens"));
         assertEquals(45L, total("charged_usd_micros"));
         assertEquals("SUCCEEDED", jdbc.queryForObject("SELECT outcome FROM provider_usage_attempts", String.class));
+    }
+
+    @ParameterizedTest
+    @CsvSource(value = {"50, NULL", "NULL, 50", "31, NULL"}, nullValues = "NULL")
+    void latePartialOverageAfterSettlementBlocksNewAdmissions(Long input, Long cost) {
+        limits(100, 100, 100, 100, 100);
+        var budget = budget();
+        var attempt = attempt(FIRST, 1, "model-a", 40, 40);
+        assertTrue(budget.reserveForDispatch(attempt));
+        budget.reconcile(attempt, report(Outcome.SUCCEEDED, Reason.COMPLETED, 10L, 10L, 20L));
+
+        var late = report(Outcome.UNKNOWN, Reason.USAGE_UNAVAILABLE, input, null, cost);
+        denies(REPORT_CONFLICT, () -> budget.reconcile(attempt, late));
+
+        assertRecordedConflict(late);
+        assertEquals(Outcome.SUCCEEDED, budget.outcome(attempt).orElseThrow());
+        assertEquals(20L, total("charged_tokens"));
+        assertEquals(20L, total("charged_usd_micros"));
+        denies(ACCOUNTING_HOLD, () -> budget.reserveForDispatch(attempt(OTHER_INSTALLATION, 1, "model-b", 1, 1)));
+    }
+
+    @Test void conflictingTerminalReportPreservesOverageEvidence() {
+        limits(100, 100, 100, 100, 100);
+        var budget = budget();
+        var attempt = attempt(FIRST, 1, "model-a", 40, 40);
+        assertTrue(budget.reserveForDispatch(attempt));
+        budget.reconcile(attempt, report(Outcome.UNKNOWN, Reason.USAGE_UNAVAILABLE, 20L, null, null));
+
+        var terminal = report(Outcome.FAILED, Reason.PROVIDER_ERROR, 15L, 5L, 45L);
+        denies(REPORT_CONFLICT, () -> budget.reconcile(attempt, terminal));
+
+        assertRecordedConflict(terminal);
+        assertEquals(Outcome.UNKNOWN, budget.outcome(attempt).orElseThrow());
+        assertEquals(20L, total("input_tokens"));
+        assertEquals(40L, total("charged_tokens"));
+        assertEquals(40L, total("charged_usd_micros"));
+        denies(ATTEMPT_CONFLICT, () -> budget.reserveForDispatch(retry(attempt)));
+        denies(ACCOUNTING_HOLD, () -> budget.reserveForDispatch(attempt(OTHER_INSTALLATION, 1, "model-b", 1, 1)));
+    }
+
+    @Test void replayingConflictingOverageDoesNotDuplicateAccounting() {
+        limits(100, 100, 100, 100, 100);
+        var budget = budget();
+        var attempt = attempt(FIRST, 1, "model-a", 40, 40);
+        assertTrue(budget.reserveForDispatch(attempt));
+        budget.reconcile(attempt, report(Outcome.SUCCEEDED, Reason.COMPLETED, 10L, 10L, 20L));
+
+        var late = report(Outcome.UNKNOWN, Reason.USAGE_UNAVAILABLE, null, null, 50L);
+        denies(REPORT_CONFLICT, () -> budget.reconcile(attempt, late));
+        denies(REPORT_CONFLICT, () -> budget().reconcile(attempt, late));
+        var altered = new Report(late.id(), late.outcome(), late.reason(), new Usage(null, null, 60L));
+        denies(REPORT_CONFLICT, () -> budget().reconcile(attempt, altered));
+
+        assertRecordedConflict(late);
+        assertEquals(2, count("provider_usage_reports"));
+        assertEquals(20L, total("charged_usd_micros"));
+        assertTrue(new MeteredProviderCalls(budget).dispatch(attempt, () -> fail("Replay reached provider")).isEmpty());
+        denies(ACCOUNTING_HOLD, () -> budget.reserveForDispatch(attempt(OTHER_INSTALLATION, 1, "model-b", 1, 1)));
+    }
+
+    private void assertRecordedConflict(Report report) {
+        var recorded = jdbc.queryForObject("""
+                SELECT input_tokens, output_tokens, usd_micros FROM provider_usage_reports
+                WHERE report_id = ? AND reconciliation_conflict AND exceeds_bound
+                """, (row, index) -> new Usage(row.getObject("input_tokens", Long.class),
+                row.getObject("output_tokens", Long.class), row.getObject("usd_micros", Long.class)), report.id());
+        assertEquals(report.usage(), recorded);
     }
 
     @Test void tokenCeilingRejectsOvercommitAndObservedOverageStopsAllFutureAdmissions() {

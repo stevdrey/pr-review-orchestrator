@@ -74,26 +74,30 @@ public final class JdbcProviderBudget implements ProviderBudget {
     @Override public void reconcile(Attempt attempt, Report report) {
         Objects.requireNonNull(attempt);
         Objects.requireNonNull(report);
-        transaction(() -> {
+        boolean conflict = transaction(() -> {
             // Allow reconciliation even after repository access is revoked. This changes accounting only.
             lockPolicy();
             var stored = load(attempt.invocationId(), attempt.ordinal());
             requireSameAttempt(attempt, stored);
             var previous = findReport(attempt, report.id());
             if (previous != null) {
-                if (!previous.equals(report)) throw new Failure(REPORT_CONFLICT);
-                return null;
+                return !previous.report().equals(report) || previous.conflict();
             }
             if (stored.outcome() != null && stored.outcome().terminal()) {
                 // A stale partial snapshot may arrive after settlement. Record it without changing balances.
                 if (report.outcome() != Outcome.UNKNOWN || !covers(stored.usage(), report.usage())) {
-                    throw new Failure(REPORT_CONFLICT);
+                    return recordConflictingOverage(attempt, stored.usage(), report);
                 }
-                insertReport(attempt, report, false);
-                return null;
+                insertReport(attempt, report, false, false);
+                return false;
             }
 
-            var usage = cumulativeUsage(stored.usage(), report);
+            Usage usage;
+            try {
+                usage = cumulativeUsage(stored.usage(), report);
+            } catch (Failure inconsistent) {
+                return recordConflictingOverage(attempt, stored.usage(), report);
+            }
             boolean exceedsBound = usage.knownTokens() > attempt.maxTokens()
                     || usage.knownUsdMicros() > attempt.maxUsdMicros();
             long chargedTokens = usage.knownTokens();
@@ -105,7 +109,7 @@ public final class JdbcProviderBudget implements ProviderBudget {
                 throw new Failure(REPORT_CONFLICT);
             }
 
-            insertReport(attempt, report, exceedsBound);
+            insertReport(attempt, report, exceedsBound, false);
             jdbc.update("""
                     UPDATE provider_usage_attempts
                     SET outcome = ?, input_tokens = ?, output_tokens = ?, usd_micros = ?,
@@ -113,8 +117,10 @@ public final class JdbcProviderBudget implements ProviderBudget {
                     WHERE invocation_id = ? AND ordinal = ?
                     """, report.outcome().name(), usage.inputTokens(), usage.outputTokens(), usage.usdMicros(),
                     chargedTokens, chargedUsdMicros, attempt.invocationId(), attempt.ordinal());
-            return null;
+            return false;
         });
+        // An authenticated overage must survive the conflict returned to the caller.
+        if (conflict) throw new Failure(REPORT_CONFLICT);
     }
 
     @Override public Optional<Outcome> outcome(Attempt attempt) {
@@ -126,14 +132,31 @@ public final class JdbcProviderBudget implements ProviderBudget {
         });
     }
 
-    private void insertReport(Attempt attempt, Report report, boolean exceedsBound) {
+    private boolean recordConflictingOverage(Attempt attempt, Usage stored, Report report) {
+        var observed = report.usage();
+        boolean addsTokenEvidence = !covers(stored.inputTokens(), observed.inputTokens())
+                || !covers(stored.outputTokens(), observed.outputTokens());
+        long input = Math.max(Objects.requireNonNullElse(stored.inputTokens(), 0L),
+                Objects.requireNonNullElse(observed.inputTokens(), 0L));
+        long output = Math.max(Objects.requireNonNullElse(stored.outputTokens(), 0L),
+                Objects.requireNonNullElse(observed.outputTokens(), 0L));
+        // Compare without summing the maxima, which can exceed the range of a single Usage.
+        if (observed.knownUsdMicros() > attempt.maxUsdMicros()
+                || observed.knownTokens() > attempt.maxTokens()
+                || (addsTokenEvidence && input > attempt.maxTokens() - output)) {
+            insertReport(attempt, report, true, true);
+        }
+        return true;
+    }
+
+    private void insertReport(Attempt attempt, Report report, boolean exceedsBound, boolean conflict) {
         jdbc.update("""
                 INSERT INTO provider_usage_reports (invocation_id, ordinal, report_id, outcome, reason,
-                    input_tokens, output_tokens, usd_micros, exceeds_bound)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    input_tokens, output_tokens, usd_micros, exceeds_bound, reconciliation_conflict)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, attempt.invocationId(), attempt.ordinal(), report.id(), report.outcome().name(),
                 report.reason().name(), report.usage().inputTokens(), report.usage().outputTokens(),
-                report.usage().usdMicros(), exceedsBound);
+                report.usage().usdMicros(), exceedsBound, conflict);
     }
 
     private static boolean covers(Usage stored, Usage reported) {
@@ -237,12 +260,13 @@ public final class JdbcProviderBudget implements ProviderBudget {
                 }, id, ordinal).stream().findFirst().orElse(null);
     }
 
-    private Report findReport(Attempt attempt, UUID id) {
+    private StoredReport findReport(Attempt attempt, UUID id) {
         return jdbc.query("""
-                SELECT outcome, reason, input_tokens, output_tokens, usd_micros FROM provider_usage_reports
+                SELECT outcome, reason, input_tokens, output_tokens, usd_micros, reconciliation_conflict
+                FROM provider_usage_reports
                 WHERE invocation_id = ? AND ordinal = ? AND report_id = ?
-                """, (rs, row) -> new Report(id, Outcome.valueOf(rs.getString("outcome")),
-                Reason.valueOf(rs.getString("reason")), usage(rs)),
+                """, (rs, row) -> new StoredReport(new Report(id, Outcome.valueOf(rs.getString("outcome")),
+                Reason.valueOf(rs.getString("reason")), usage(rs)), rs.getBoolean("reconciliation_conflict")),
                 attempt.invocationId(), attempt.ordinal(), id).stream().findFirst().orElse(null);
     }
 
@@ -290,4 +314,5 @@ public final class JdbcProviderBudget implements ProviderBudget {
     private record Amount(BigDecimal tokens, BigDecimal usdMicros) {}
     private record Totals(Amount global, Amount installation, Amount repository, Amount pr) {}
     private record StoredAttempt(Attempt attempt, Outcome outcome, Usage usage) {}
+    private record StoredReport(Report report, boolean conflict) {}
 }
