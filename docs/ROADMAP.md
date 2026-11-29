@@ -36,6 +36,8 @@ Issue #29's [Decisions routing spike](spikes/issue-29-decisions-routing.md) comp
 
 Issue #30 adds a private [review observability dashboard and operator alert feed](development/review-observability.md). Operators can investigate review actions by delivery and exact SHA, inspect usage and failure evidence, and monitor dead letters, budget denials and overdue reviews.
 
+Issue #31 adds an opt-in [OpenAI Responses adapter](development/openai-deep-review.md) with SHA-bound structured findings, baseline and policy gates, and shared provider metering. Live input acquisition, result ingestion and provider billing verification require deployment integrations.
+
 | Phase | Priority | Outcome | Exit condition |
 | --- | --- | --- | --- |
 | [EPIC 1](https://github.com/stevdrey/pr-review-orchestrator/issues/1) — Foundations & GitHub App | P0 | Java 27 / Spring Boot skeleton, Postgres/Flyway, verified GitHub webhooks, durable event inbox | Replay and unauthorized events do not cause duplicate/unauthorized actions |

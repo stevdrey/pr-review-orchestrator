@@ -1,0 +1,526 @@
+package io.github.stevdrey.prrevieworchestrator.adapters.ai;
+
+import static io.github.stevdrey.prrevieworchestrator.adapters.ai.OpenAiReviewOutput.JSON;
+import static io.github.stevdrey.prrevieworchestrator.domain.DeepReview.Status.*;
+import static io.github.stevdrey.prrevieworchestrator.domain.ReviewTransition.Action.*;
+import static org.junit.jupiter.api.Assertions.*;
+
+import com.sun.net.httpserver.HttpServer;
+import io.github.stevdrey.prrevieworchestrator.adapters.persistence.*;
+import io.github.stevdrey.prrevieworchestrator.application.*;
+import io.github.stevdrey.prrevieworchestrator.domain.*;
+import io.github.stevdrey.prrevieworchestrator.domain.ReviewEvidence.*;
+import io.github.stevdrey.prrevieworchestrator.ports.DeepReviewAuthority;
+import io.github.stevdrey.prrevieworchestrator.ports.DeepReviewProvider;
+import io.github.stevdrey.prrevieworchestrator.ports.ProviderBudget;
+import io.github.stevdrey.prrevieworchestrator.ports.ReviewRequestStore.Receipt;
+import java.math.BigDecimal;
+import java.net.InetSocketAddress;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import org.flywaydb.core.Flyway;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
+import org.testcontainers.postgresql.PostgreSQLContainer;
+import org.testcontainers.utility.DockerImageName;
+
+@Testcontainers
+class OpenAiDeepReviewIntegrationTest {
+    private static final String HEAD = "a".repeat(40);
+    private static final String BASE = "b".repeat(40);
+    private static final PullRequestId PR = new PullRequestId(new RepositoryScope(101, 1001), 7);
+    private static final ReviewTransition.Gates CLEAR = new ReviewTransition.Gates(
+            true, false, false, true, false, ReviewTransition.Ci.PASSED);
+    private static final OpenAiReviewPricing PRICING = new OpenAiReviewPricing(LocalDate.of(2026, 11, 29),
+            new BigDecimal("2.50"), new BigDecimal("0.25"), new BigDecimal("15"));
+    private static final String FINDING = """
+            {"severity":"HIGH","location":{"path":"src/Example.java","side":"RIGHT","line":7},
+             "summary":"Validate the divisor before dividing.",
+             "evidence":"total / count"}
+            """;
+    private static final int OUTPUT_LIMIT = 512;
+
+    @Container
+    private static final PostgreSQLContainer POSTGRES = new PostgreSQLContainer(DockerImageName.parse(
+            Objects.requireNonNull(System.getProperty("test.postgres.image"))).asCompatibleSubstituteFor("postgres"));
+
+    private JdbcTemplate jdbc;
+    private DataSourceTransactionManager manager;
+    private JdbcReviewStateStore states;
+    private RepositoryAuthorization authorization;
+    private ReviewLifecycle lifecycle;
+    private HttpServer server;
+    private String responseBody;
+    private int statusCode;
+    private Duration delay;
+    private String remoteHead;
+    private boolean approved;
+    private final AtomicInteger checks = new AtomicInteger();
+    private final AtomicInteger posts = new AtomicInteger();
+    private final AtomicReference<String> submitted = new AtomicReference<>();
+    private final AtomicReference<String> correlation = new AtomicReference<>();
+
+    @BeforeEach
+    void setup() throws Exception {
+        var source = new DriverManagerDataSource(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
+        Flyway.configure().dataSource(source).load().migrate();
+        jdbc = new JdbcTemplate(source);
+        manager = new DataSourceTransactionManager(source);
+        jdbc.execute("TRUNCATE installations CASCADE");
+        jdbc.update("INSERT INTO installations (installation_id, account_id) VALUES (101, 1)");
+        jdbc.update("INSERT INTO installation_repositories (installation_id, repository_id, enabled) VALUES (101, 1001, true)");
+        RepositoryPolicyFixtures.allowReviews(jdbc, "codex", "openai");
+        jdbc.update("DELETE FROM provider_budget_policy");
+        jdbc.update("INSERT INTO provider_budget_policy DEFAULT VALUES");
+        allowBudget();
+        states = new JdbcReviewStateStore(jdbc, manager);
+        authorization = new RepositoryAuthorization(Set.of(PR.scope()), new JdbcInstallationAuthorization(jdbc));
+        lifecycle = new ReviewLifecycle(states, authorization);
+        remoteHead = HEAD;
+        approved = true;
+        statusCode = 200;
+        delay = Duration.ZERO;
+        responseBody = output(HEAD, FINDING);
+        server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/v1/responses", exchange -> {
+            try (exchange) {
+                posts.incrementAndGet();
+                submitted.set(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+                correlation.set(exchange.getRequestHeaders().getFirst("X-Client-Request-Id"));
+                Thread.sleep(delay);
+                byte[] body = responseBody.getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(statusCode, body.length);
+                exchange.getResponseBody().write(body);
+            } catch (InterruptedException stop) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        server.start();
+    }
+
+    @AfterEach
+    void closeServer() {
+        if (server != null) server.stop(0);
+    }
+
+    @Test
+    void springActivationIsOptInAndRequiresTrustedAuthority(@TempDir Path directory) throws Exception {
+        var key = Files.writeString(directory.resolve("api-key"), "fixture-key-abcdefg");
+        var context = new ApplicationContextRunner().withUserConfiguration(OpenAiDeepReviewConfiguration.class)
+                .withBean(JdbcTemplate.class, () -> jdbc)
+                .withBean(PlatformTransactionManager.class, () -> manager)
+                .withBean(JdbcReviewStateStore.class, () -> states)
+                .withBean(RepositoryAuthorization.class, () -> authorization)
+                .withBean(MeteredProviderCalls.class, () -> new MeteredProviderCalls(new JdbcProviderBudget(jdbc, manager, authorization)));
+        context.run(running -> assertTrue(running.getBeansOfType(DeepReviewProvider.class).isEmpty()));
+        var enabled = context.withPropertyValues(
+                "orchestrator.openai-deep-review.enabled=true",
+                "orchestrator.openai-deep-review.api-key-file=" + key,
+                "orchestrator.openai-deep-review.billing-account=fixture",
+                "orchestrator.openai-deep-review.pricing-effective-date=2026-11-29",
+                "orchestrator.openai-deep-review.input-rate=2.5",
+                "orchestrator.openai-deep-review.cached-input-rate=0.25",
+                "orchestrator.openai-deep-review.output-rate=15",
+                "orchestrator.openai-deep-review.timeout=3s",
+                "orchestrator.openai-deep-review.max-output-tokens=512");
+        enabled.run(running -> assertNotNull(running.getStartupFailure()));
+        enabled.withBean(DeepReviewAuthority.class, () -> fixtureAuthority(false))
+                .run(running -> assertInstanceOf(OpenAiDeepReview.class, running.getBean(DeepReviewProvider.class)));
+    }
+
+    @Test
+    void validatesFindingsAndAccountsActualUsageForOnePhysicalAttempt() {
+        var current = approveBaseline();
+        var input = input(current);
+        var provider = provider(Duration.ofSeconds(3), () -> {});
+        var result = provider.review(input);
+
+        assertEquals(COMPLETED, result.status());
+        assertEquals(HEAD, result.headSha());
+        assertEquals(BASE, result.baseSha());
+        assertEquals("resp_test", result.responseId());
+        assertEquals(List.of(new DeepReview.Finding(Severity.HIGH, input.diff().getFirst().location(),
+                "Validate the divisor before dividing.", "total / count")), result.findings());
+        assertEquals(result.requestId().toString(), correlation.get());
+        assertEquals(2, checks.get());
+        assertEquals(1, posts.get());
+        assertEquals(DUPLICATE, provider.review(input).status());
+        assertEquals(1, posts.get());
+        assertEquals("SUCCEEDED", ledger("outcome", String.class));
+        assertEquals(100L, ledger("input_tokens", Long.class));
+        assertEquals(25L, ledger("output_tokens", Long.class));
+        assertEquals(603L, ledger("usd_micros", Long.class));
+        assertEquals(1, jdbc.queryForObject("SELECT count(*) FROM review_clean_evidence", Integer.class));
+        assertEquals(current, lifecycle.find(PR).orElseThrow());
+
+        var sent = JSON.readTree(submitted.get());
+        assertFalse(sent.path("store").asBoolean());
+        assertEquals("in_memory", sent.path("prompt_cache_retention").asString());
+        assertEquals(0, sent.path("tools").size());
+        assertTrue(sent.path("text").path("format").path("strict").asBoolean());
+        assertEquals(OUTPUT_LIMIT, sent.path("max_output_tokens").asInt());
+        assertEquals(HEAD, JSON.readTree(sent.path("input").asString()).path("head_sha").asString());
+        assertFalse(submitted.get().contains("fixture-key"));
+    }
+
+    @Test
+    void requiresCorrelatedBaselineEvenIfLegacyProjectionIsClean() {
+        var legacy = step(reviewing(), BASELINE_CLEAN);
+        var provider = provider(Duration.ofSeconds(3), () -> {});
+        var denied = assertThrows(ReviewRequestFailure.class, () -> provider.review(input(legacy)));
+        assertEquals(ReviewRequestFailure.Code.POLICY_DENIED, denied.code());
+        assertEquals(0, posts.get());
+    }
+
+    @Test
+    void staleAdmissionCannotPauseThePrWhenIterationsAreExhausted() {
+        var current = approveBaseline();
+        jdbc.update("UPDATE review_requests SET iteration = 6 WHERE stage = 'BASELINE'");
+        var fresh = input(current);
+        var stale = new DeepReview.Input(PR, BASE, HEAD, current.version() - 1, 0, 1, fresh.diff(), fresh.context());
+        var provider = provider(Duration.ofSeconds(3), () -> {});
+
+        assertEquals(ReviewRequestFailure.Code.POLICY_DENIED,
+                assertThrows(ReviewRequestFailure.class, () -> provider.review(stale)).code());
+        assertEquals(current, lifecycle.find(PR).orElseThrow());
+
+        assertEquals(ReviewRequestFailure.Code.LIMIT_REACHED,
+                assertThrows(ReviewRequestFailure.class, () -> provider.review(fresh)).code());
+        assertEquals(PullRequestReview.Intervention.ITERATION_LIMIT, lifecycle.find(PR).orElseThrow().intervention());
+        assertEquals(0, posts.get());
+    }
+
+    @Test
+    void refusesUnapprovedInputAndExhaustedBudgetBeforeAnyProviderCall() {
+        var input = input(approveBaseline());
+        var provider = provider(Duration.ofSeconds(3), () -> {});
+        approved = false;
+        assertThrows(ReviewRequestFailure.class, () -> provider.review(input));
+        approved = true;
+        jdbc.update("UPDATE provider_budget_policy SET global_usd_micros = 1");
+        assertEquals(ProviderUsage.Failure.Code.GLOBAL_LIMIT,
+                assertThrows(ProviderUsage.Failure.class, () -> provider.review(input)).code());
+        assertEquals(0, posts.get());
+        allowBudget();
+        assertEquals(COMPLETED, provider.review(input).status());
+    }
+
+    @Test
+    void staleInputCannotSpendTheUnusedPermitAfterABudgetDenial() {
+        var current = approveBaseline();
+        var input = input(current);
+        var provider = provider(Duration.ofSeconds(3), () -> {});
+        jdbc.update("UPDATE provider_budget_policy SET global_usd_micros = 1");
+        assertEquals(ProviderUsage.Failure.Code.GLOBAL_LIMIT,
+                assertThrows(ProviderUsage.Failure.class, () -> provider.review(input)).code());
+        var resumed = step(step(current, PAUSE), RESUME);
+        allowBudget();
+
+        assertEquals(ReviewRequestFailure.Code.POLICY_DENIED,
+                assertThrows(ReviewRequestFailure.class, () -> provider.review(input)).code());
+        assertEquals(0, posts.get());
+        assertEquals(COMPLETED, provider.review(input(resumed)).status());
+        assertEquals(1, posts.get());
+    }
+
+    @Test
+    void repositoryHoldCommittedAfterReservationBlocksSendAndReleasesBudget() {
+        var input = input(approveBaseline());
+        var provider = provider(Duration.ofSeconds(3), () -> {
+            // Simulate a policy edit after admission, before the final fenced dispatch.
+            jdbc.update("""
+                    INSERT INTO repository_review_policy_versions
+                        (installation_id, repository_id, version, stages, providers, require_passing_ci,
+                            iteration_cap, held, changed_by, change_kind)
+                    VALUES (101, 1001, 2, ARRAY['BASELINE', 'DEEP'], ARRAY['codex', 'openai'],
+                        false, 6, true, 1, 'PAUSE')
+                    """);
+        });
+        assertEquals(GUARD_DENIED, provider.review(input).status());
+        assertEquals("NOT_SENT", ledger("outcome", String.class));
+        assertEquals(0L, ledger("charged_usd_micros", Long.class));
+        assertEquals(0, posts.get());
+    }
+
+    @Test
+    void localVersionChangeAfterReservationBlocksSend() {
+        var state = approveBaseline();
+        var provider = provider(Duration.ofSeconds(3), () -> step(state, CONFIRM_HEAD));
+        assertEquals(STALE, provider.review(input(state)).status());
+        assertEquals("NOT_SENT", ledger("outcome", String.class));
+        assertEquals(0, posts.get());
+    }
+
+    @Test
+    void staleRemoteHeadBeforeSendNeverReachesProvider() {
+        var input = input(approveBaseline());
+        remoteHead = BASE;
+        assertEquals(STALE, provider(Duration.ofSeconds(3), () -> {}).review(input).status());
+        assertEquals("NOT_SENT", ledger("outcome", String.class));
+        assertEquals(0, posts.get());
+    }
+
+    @Test
+    void staleRemoteHeadAfterSendDropsFindingsAndKeepsUsage() {
+        var input = input(approveBaseline());
+        var result = provider(Duration.ofSeconds(3), () -> {}, true).review(input);
+        assertEquals(STALE, result.status());
+        assertEquals(List.of(), result.findings());
+        assertEquals(1, posts.get());
+        assertEquals("SUCCEEDED", ledger("outcome", String.class));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"other.java", "\"LEFT\"", "\"line\":17", "nonexistent evidence"})
+    void rejectsHallucinatedLocationOrEvidence(String anomaly) {
+        var input = input(approveBaseline());
+        String finding = switch (anomaly) {
+            case "other.java" -> FINDING.replace("src/Example.java", "src/other.java");
+            case "\"LEFT\"" -> FINDING.replace("\"RIGHT\"", anomaly);
+            case "\"line\":17" -> FINDING.replace("\"line\":7", anomaly);
+            default -> FINDING.replace("total / count", anomaly);
+        };
+        responseBody = output(HEAD, finding);
+        var result = provider(Duration.ofSeconds(3), () -> {}).review(input);
+        assertEquals(INVALID_RESPONSE, result.status());
+        assertEquals(List.of(), result.findings());
+        assertEquals("FAILED", ledger("outcome", String.class));
+    }
+
+    @Test
+    void reportsRefusalAndBillsUsageWithoutFindings() {
+        var input = input(approveBaseline());
+        responseBody = response("""
+                {"type":"refusal","refusal":"fixture"}
+                """);
+        var result = provider(Duration.ofSeconds(3), () -> {}).review(input);
+        assertEquals(REFUSED, result.status());
+        assertTrue(result.findings().isEmpty());
+        assertEquals("FAILED", ledger("outcome", String.class));
+        assertEquals(603L, ledger("charged_usd_micros", Long.class));
+    }
+
+    @Test
+    void returnsAValidatedGeneralFindingWithoutInventingAnInlineLocation() {
+        var input = input(approveBaseline());
+        responseBody = output(HEAD, FINDING.replace("{\"path\":\"src/Example.java\",\"side\":\"RIGHT\",\"line\":7}", "null"));
+        var result = provider(Duration.ofSeconds(3), () -> {}).review(input);
+        assertEquals(COMPLETED, result.status());
+        assertNull(result.findings().getFirst().location());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"stale", "duplicate", "trailing", "shape"})
+    void rejectsInvalidStructuredResults(String anomaly) {
+        var input = input(approveBaseline());
+        String text = "{\"head_sha\":\"" + HEAD + "\",\"findings\":[]}";
+        responseBody = response(JSON.writeValueAsString(Map.of("type", "output_text", "text", switch (anomaly) {
+            case "stale" -> text.replace(HEAD, BASE);
+            case "duplicate" -> text.replace("\"findings\":", "\"findings\":[],\"findings\":");
+            case "trailing" -> text + " {}";
+            default -> text.replace("[]", "{}");
+        })));
+        assertEquals(INVALID_RESPONSE, provider(Duration.ofSeconds(3), () -> {}).review(input).status());
+        assertEquals("FAILED", ledger("outcome", String.class));
+    }
+
+    @Test
+    void inputAboveTheProviderBoundPreservesOverageAndPausesAccounting() {
+        var input = input(approveBaseline());
+        responseBody = output(HEAD, "").replace("\"input_tokens\":100", "\"input_tokens\":1051000")
+                .replace("\"total_tokens\":125", "\"total_tokens\":1051025");
+        assertEquals(BOUND_EXCEEDED, provider(Duration.ofSeconds(3), () -> {}).review(input).status());
+        assertEquals(1051000L, ledger("input_tokens", Long.class));
+        assertTrue(jdbc.queryForObject("SELECT exceeds_bound FROM provider_usage_reports", Boolean.class));
+    }
+
+    @Test
+    void rateLimitRetainsHoldAndNeverRetries() {
+        var input = input(approveBaseline());
+        statusCode = 429;
+        var provider = provider(Duration.ofSeconds(3), () -> {});
+        assertEquals(RATE_LIMITED, provider.review(input).status());
+        assertEquals("UNKNOWN", ledger("outcome", String.class));
+        assertEquals(PRICING.maximumCost(OUTPUT_LIMIT), ledger("charged_usd_micros", Long.class));
+        assertEquals(ProviderUsage.Failure.Code.OUTCOME_UNKNOWN,
+                assertThrows(ProviderUsage.Failure.class, () -> provider.review(input)).code());
+        assertEquals(1, posts.get());
+    }
+
+    @Test
+    void timeoutRetainsHoldAndNeverRetries() {
+        var input = input(approveBaseline());
+        delay = Duration.ofSeconds(2);
+        var result = provider(Duration.ofMillis(500), () -> {}).review(input);
+        assertEquals(TIMED_OUT, result.status());
+        assertEquals("UNKNOWN", ledger("outcome", String.class));
+        assertEquals(PRICING.maximumCost(OUTPUT_LIMIT), ledger("charged_usd_micros", Long.class));
+        assertEquals(1, posts.get());
+    }
+
+    @Test
+    void neverAcceptsAnUnmeteredCleanResponse() {
+        var input = input(approveBaseline());
+        responseBody = output(HEAD, "").replace("\"cached_tokens\":10", "\"cached_tokens\":null");
+        assertEquals(USAGE_UNAVAILABLE, provider(Duration.ofSeconds(3), () -> {}).review(input).status());
+        assertEquals("UNKNOWN", ledger("outcome", String.class));
+        assertEquals(100L, ledger("input_tokens", Long.class));
+    }
+
+    @Test
+    void concurrentCallsShareOnePermit() throws Exception {
+        var input = input(approveBaseline());
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var provider = provider(Duration.ofSeconds(3), () -> {
+            entered.countDown();
+            try {
+                if (!release.await(5, TimeUnit.SECONDS)) fail("Concurrent caller did not arrive");
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                fail("Concurrent fixture interrupted");
+            }
+        });
+        try (var threads = Executors.newVirtualThreadPerTaskExecutor()) {
+            var winner = threads.submit(() -> provider.review(input));
+            try {
+                assertTrue(entered.await(5, TimeUnit.SECONDS));
+                assertEquals(ProviderUsage.Failure.Code.OUTCOME_UNKNOWN,
+                        assertThrows(ProviderUsage.Failure.class, () -> provider.review(input)).code());
+            } finally {
+                release.countDown();
+            }
+            assertEquals(COMPLETED, winner.get(5, TimeUnit.SECONDS).status());
+        }
+        assertEquals(1, posts.get());
+    }
+
+    private OpenAiDeepReview provider(Duration timeout, Runnable afterBudget) {
+        return provider(timeout, afterBudget, false);
+    }
+
+    private OpenAiDeepReview provider(Duration timeout, Runnable afterBudget, boolean moveAfterSend) {
+        var requests = new JdbcReviewRequestStore(jdbc, manager, states);
+        var budget = new JdbcProviderBudget(jdbc, manager, authorization);
+        var intercepted = new ProviderBudget() {
+            @Override public boolean reserveForDispatch(ProviderUsage.Attempt attempt) {
+                boolean reserved = budget.reserveForDispatch(attempt);
+                if (reserved) afterBudget.run();
+                return reserved;
+            }
+            @Override public void reconcile(ProviderUsage.Attempt attempt, ProviderUsage.Report report) {
+                budget.reconcile(attempt, report);
+            }
+            @Override public Optional<ProviderUsage.Outcome> outcome(ProviderUsage.Attempt attempt) {
+                return budget.outcome(attempt);
+            }
+        };
+        var endpoint = URI.create("http://127.0.0.1:" + server.getAddress().getPort() + "/v1/responses");
+        var responses = new OpenAiResponses(endpoint, "fixture-key-abcdefg", timeout, OUTPUT_LIMIT, PRICING);
+        return new OpenAiDeepReview(responses, PRICING, "fixture", requests, new MeteredProviderCalls(intercepted),
+                authorization, fixtureAuthority(moveAfterSend));
+    }
+
+    private DeepReviewAuthority fixtureAuthority(boolean moveAfterSend) {
+        return new DeepReviewAuthority() {
+            @Override public void requireApproved(DeepReview.Input input, ProviderUsage.Attribution attribution) {
+                if (!approved) throw new ReviewRequestFailure(ReviewRequestFailure.Code.POLICY_DENIED);
+            }
+            @Override public Revision current(PullRequestId pr) {
+                int reads = checks.incrementAndGet();
+                return new Revision(pr, BASE, moveAfterSend && reads == 2 ? BASE : remoteHead, true, false);
+            }
+        };
+    }
+
+    private PullRequestReview reviewing() {
+        return step(step(lifecycle.create(PR, HEAD), MARK_READY), START_REVIEW);
+    }
+
+    private PullRequestReview approveBaseline() {
+        var current = reviewing();
+        var requests = new JdbcReviewRequestStore(jdbc, manager, states);
+        var request = new ReviewRequest(PR, HEAD, "BASELINE", "codex", ReviewRequest.Trigger.PR_OPENED, 1, false);
+        UUID id = requests.reserve(request, 1, 6, () -> {}, () -> {}).id();
+        requests.send(request, id, () -> {}, guard -> new Receipt(10, true));
+        var cycle = UUID.randomUUID();
+        jdbc.update("""
+                INSERT INTO review_cycles (id, installation_id, repository_id, pr_number, head_sha, stage, review_provider, iteration)
+                VALUES (?, 101, 1001, 7, ?, 'BASELINE', 'codex', 1)
+                """, cycle, HEAD);
+        var run = new ReviewOutcome.Run(PR, HEAD, "codex", ReviewOutcome.Stage.BASELINE, id, cycle, "github", "fixture-codex");
+        var review = new Source("R1", Kind.REVIEW, "R1", null, null, run.reviewer(), HEAD, null,
+                "0".repeat(64), Instant.now(), "COMMENTED", null, null, null, null, null, Severity.UNKNOWN, Feedback.NONE);
+        var snapshot = new Snapshot(UUID.randomUUID(), cycle, PR, "github", HEAD, Instant.now(), List.of(review));
+        new JdbcReviewEvidenceStore(jdbc, manager).ingest(snapshot, () -> {});
+        var completion = new ReviewOutcome.Completion(run, "R1", ReviewOutcome.Status.COMPLETED, ReviewOutcome.Conclusion.NO_FINDINGS);
+        var outcomes = new AssessReviewOutcome(new JdbcReviewOutcomeStore(jdbc, states), authorization);
+        return outcomes.recordClean(new ReviewOutcome.Assessment(run, current.version(), completion, snapshot.id()),
+                UUID.randomUUID(), CLEAR);
+    }
+
+    private PullRequestReview step(PullRequestReview state, ReviewTransition.Action action) {
+        return lifecycle.apply(PR, new ReviewTransition(UUID.randomUUID(), state.version(), HEAD, action, null, CLEAR));
+    }
+
+    private DeepReview.Input input(PullRequestReview state) {
+        var location = new DeepReview.Location("src/Example.java", DeepReview.Side.RIGHT, 7);
+        return new DeepReview.Input(PR, BASE, HEAD, state.version(), 0, 1,
+                List.of(new DeepReview.DiffLine(location, DeepReview.Change.ADDED, "return total / count;")), "No extra files.");
+    }
+
+    private void allowBudget() {
+        jdbc.update("""
+                UPDATE provider_budget_policy SET global_tokens = 2000000, installation_tokens = 2000000,
+                    repository_tokens = 2000000, pr_tokens = 2000000, global_usd_micros = 6000000,
+                    installation_usd_micros = 6000000, repository_usd_micros = 6000000, pr_usd_micros = 6000000
+                """);
+    }
+
+    private <T> T ledger(String column, Class<T> type) {
+        return jdbc.queryForObject("SELECT " + column + " FROM provider_usage_attempts WHERE provider = 'openai'", type);
+    }
+
+    private String output(String head, String findings) {
+        return response(JSON.writeValueAsString(Map.of("type", "output_text", "text",
+                "{\"head_sha\":\"" + head + "\",\"findings\":[" + findings + "]}")));
+    }
+
+    private String response(String content) {
+        return """
+                {"object":"response","model":"gpt-5.4-2026-03-05","service_tier":"default",
+                 "id":"resp_test","status":"completed","error":null,"incomplete_details":null,
+                 "output":[{"type":"reasoning","summary":[]},{"type":"message","role":"assistant",
+                            "status":"completed","content":[%s]}],
+                 "usage":{"input_tokens":100,"input_tokens_details":{"cached_tokens":10},
+                          "output_tokens":25,"total_tokens":125}}
+                """.formatted(content);
+    }
+}

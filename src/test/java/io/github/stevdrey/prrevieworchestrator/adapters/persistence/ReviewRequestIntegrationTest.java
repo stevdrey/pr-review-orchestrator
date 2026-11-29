@@ -173,6 +173,11 @@ class ReviewRequestIntegrationTest {
 
     @Test void botCommentsAndReviewEventsNeverCreateReservationsEvenForNewSha() {
         for (var trigger : ReviewRequest.Trigger.values()) {
+            if (trigger == ReviewRequest.Trigger.APPROVED_DEEP_REVIEW) {
+                assertThrows(IllegalArgumentException.class,
+                        () -> new ReviewRequest(PR, HEAD, "DEEP", "openai", trigger, 99, true));
+                continue;
+            }
             UUID command = trigger == ReviewRequest.Trigger.PLANNED_REREVIEW ? UUID.randomUUID() : null;
             var bot = new ReviewRequest(PR, HEAD, "BASELINE", "codex", trigger, 99, true, 0, command);
             assertEquals(IGNORED, adapter().request(bot));

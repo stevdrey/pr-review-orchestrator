@@ -3,12 +3,14 @@ package io.github.stevdrey.prrevieworchestrator.adapters.persistence;
 import io.github.stevdrey.prrevieworchestrator.domain.*;
 import io.github.stevdrey.prrevieworchestrator.domain.PullRequestReview.Intervention;
 import io.github.stevdrey.prrevieworchestrator.domain.RepositoryReviewPolicy.Snapshot;
+import io.github.stevdrey.prrevieworchestrator.ports.DeepReviewRequests;
 import io.github.stevdrey.prrevieworchestrator.ports.ReviewRequestStore;
 import java.time.Duration;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -20,9 +22,10 @@ import static io.github.stevdrey.prrevieworchestrator.domain.ReviewRequestFailur
 /** Permanent reservation, one-shot send permit, then an authorized bounded send.
  * Never delete reservations/redrive unknown effects: an absent comment search cannot prove absence.
  */
-public final class JdbcReviewRequestStore implements ReviewRequestStore {
+public final class JdbcReviewRequestStore implements ReviewRequestStore, DeepReviewRequests {
     private final JdbcTemplate jdbc;
     private final TransactionTemplate transactions;
+    private final TransactionTemplate deepTransactions;
     private final JdbcReviewStateStore states;
     private final JdbcRepositoryPolicy repositoryPolicy;
     private final JdbcSandboxCodexBudget sandboxBudget;
@@ -45,6 +48,9 @@ public final class JdbcReviewRequestStore implements ReviewRequestStore {
         transactions = new TransactionTemplate(manager);
         transactions.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
         transactions.setTimeout(8);
+        deepTransactions = new TransactionTemplate(manager);
+        deepTransactions.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        deepTransactions.setTimeout(45);
     }
     private <T> T transaction(Supplier<T> operation) {
         try {
@@ -57,6 +63,14 @@ public final class JdbcReviewRequestStore implements ReviewRequestStore {
         } catch (RuntimeException failure) { throw ReviewRequestFailure.sanitized(failure); }
     }
     @Override public Reservation reserve(ReviewRequest request, long actorId, int limit, Runnable authorize, Runnable approve) {
+        if (request.trigger() == ReviewRequest.Trigger.APPROVED_DEEP_REVIEW) {
+            throw new ReviewRequestFailure(UNSUPPORTED_TRIGGER);
+        }
+        return reserveRequest(request, actorId, limit, authorize, ignored -> {}, approve);
+    }
+
+    private Reservation reserveRequest(ReviewRequest request, long actorId, int limit, Runnable authorize,
+            Consumer<PullRequestReview> validateCurrent, Runnable approve) {
         requireIndependentDispatch();
         if (actorId <= 0 || limit < 1 || limit > 6) throw new IllegalArgumentException("Invalid review policy");
         var reservation = transaction(() -> {
@@ -65,12 +79,22 @@ public final class JdbcReviewRequestStore implements ReviewRequestStore {
             PostgresLocks.lockPr(jdbc, pr);
             if (request.sourceDeliveryId() != null) requireSourceDelivery(request);
             var existing = jdbc.query("""
-                    SELECT id, state FROM review_requests WHERE request_key = ?
-                    """, (rs, row) -> new Reservation(rs.getObject("id", UUID.class),
-                    State.valueOf(rs.getString("state")), false), request.key());
+                    SELECT id, state, actor_id, request_trigger FROM review_requests WHERE request_key = ?
+                    """, (rs, row) -> {
+                if (request.trigger() == ReviewRequest.Trigger.APPROVED_DEEP_REVIEW
+                        && (rs.getLong("actor_id") != actorId
+                            || !request.trigger().name().equals(rs.getString("request_trigger")))) {
+                    throw new ReviewRequestFailure(ACTOR_DENIED);
+                }
+                return new Reservation(rs.getObject("id", UUID.class), State.valueOf(rs.getString("state")), false);
+            }, request.key());
             // The caller authorizes duplicate reads; only a new reservation needs policy/budget approval.
             if (!existing.isEmpty()) {
                 var found = existing.getFirst();
+                if (request.trigger() == ReviewRequest.Trigger.APPROVED_DEEP_REVIEW && found.state() == State.RESERVED) {
+                    // A budget denial can leave an unused reservation. Only current input can claim it.
+                    validateCurrent.accept(requireCurrentVisit(request));
+                }
                 // A planned retry reconciles START_REVIEW from a receipt committed by an earlier attempt.
                 if (request.plannedCommandId() != null && (found.state() == State.COMMENT_CREATED
                         || found.state() == State.COMMENT_CREATED_HEAD_UNCONFIRMED)) {
@@ -79,6 +103,7 @@ public final class JdbcReviewRequestStore implements ReviewRequestStore {
                 return found;
             }
             var current = requireCurrentVisit(request);
+            validateCurrent.accept(current);
             // A V13 match preserves deduplication. Only the epoch in the original key authorizes a send.
             var reconciled = jdbc.query("""
                     SELECT id, state FROM review_requests
@@ -88,7 +113,12 @@ public final class JdbcReviewRequestStore implements ReviewRequestStore {
                     State.valueOf(rs.getString("state")), false), request.pr().scope().installationId(),
                     request.pr().scope().repositoryId(), request.pr().number(), request.headSha(),
                     request.stage(), request.provider(), request.headEpoch());
-            if (!reconciled.isEmpty()) return reconciled.getFirst();
+            if (!reconciled.isEmpty()) {
+                if (request.trigger() == ReviewRequest.Trigger.APPROVED_DEEP_REVIEW) {
+                    throw new ReviewRequestFailure(POLICY_DENIED);
+                }
+                return reconciled.getFirst();
+            }
             var active = repositoryPolicy.lockCurrent(pr.scope());
             var pinned = request.plannedCommandId() == null ? active
                     : repositoryPolicy.pinned(pr.scope(), requirePlannedReview(request, current));
@@ -144,12 +174,19 @@ public final class JdbcReviewRequestStore implements ReviewRequestStore {
         if (!matched) throw new ReviewRequestFailure(UNSUPPORTED_TRIGGER);
     }
     @Override public void send(ReviewRequest request, UUID id, Runnable guards, Function<Runnable, Receipt> effect) {
+        if (request.trigger() == ReviewRequest.Trigger.APPROVED_DEEP_REVIEW) {
+            throw new ReviewRequestFailure(UNSUPPORTED_TRIGGER);
+        }
         requireIndependentDispatch();
         try {
             transaction(() -> {
                 PostgresLocks.lockPr(jdbc, request.pr());
                 guards.run();
-                int claimed = jdbc.update("UPDATE review_requests SET state = 'ATTEMPTED' WHERE id = ? AND request_key = ? AND state = 'RESERVED'",
+                int claimed = jdbc.update("""
+                        UPDATE review_requests SET state = 'ATTEMPTED'
+                        WHERE id = ? AND request_key = ? AND state = 'RESERVED'
+                            AND request_trigger IS DISTINCT FROM 'APPROVED_DEEP_REVIEW'
+                        """,
                         id, request.key());
                 if (claimed != 1) throw new ReviewRequestFailure(OUTCOME_UNKNOWN);
                 // Policy is enforced once, under the lock held across the effect; a denial there is still NOT_SENT.
@@ -213,6 +250,76 @@ public final class JdbcReviewRequestStore implements ReviewRequestStore {
         } catch (RuntimeException failure) {
             throw new ReviewRequestFailure(STORE_UNAVAILABLE);
         }
+    }
+
+    @Override
+    public UUID reserveDeepReview(DeepReview.Input input, Runnable authorize) {
+        var request = deepRequest(input);
+        return reserveRequest(request, input.actorId(), RepositoryReviewPolicy.MAX_ITERATIONS, authorize,
+                current -> requireDeepBaseline(input, current), () -> {}).id();
+    }
+
+    /**
+     * The caller already holds the independently committed provider-budget permit. Keep policy,
+     * PR and membership locks until the bounded observation returns. Provider usage owns settlement.
+     */
+    @Override
+    public void sendDeepReview(DeepReview.Input input, UUID id, Runnable authorize, Consumer<Runnable> effect) {
+        requireIndependentDispatch();
+        var request = deepRequest(input);
+        var pr = request.pr();
+        try {
+            deepTransactions.executeWithoutResult(status -> {
+                try {
+                    PostgresDeadlines.apply(jdbc, Duration.ofSeconds(45));
+                    authorize.run();
+                    PostgresLocks.lockPr(jdbc, pr);
+                    requireDeepBaseline(input, requireCurrentVisit(request));
+                    int claimed = jdbc.update("""
+                            UPDATE review_requests SET state = 'ATTEMPTED'
+                            WHERE id = ? AND request_key = ? AND request_trigger = 'APPROVED_DEEP_REVIEW'
+                              AND actor_id = ? AND state = 'RESERVED'
+                            """, id, request.key(), input.actorId());
+                    if (claimed != 1) throw new ReviewRequestFailure(POLICY_DENIED);
+                    Runnable policy = sendPolicyCheck(request, id);
+                    policy.run();
+                    effect.accept(policy);
+                } catch (RuntimeException failure) {
+                    throw ReviewRequestFailure.sanitized(failure);
+                }
+            });
+        } catch (RuntimeException failure) {
+            throw ReviewRequestFailure.sanitized(failure);
+        }
+    }
+
+    private ReviewRequest deepRequest(DeepReview.Input input) {
+        return new ReviewRequest(input.pr(), input.headSha(), "DEEP", "openai",
+                ReviewRequest.Trigger.APPROVED_DEEP_REVIEW, input.actorId(), false, input.headEpoch());
+    }
+
+    private void requireDeepBaseline(DeepReview.Input input, PullRequestReview current) {
+        if (current == null || current.version() != input.expectedVersion()
+                || current.state() != PullRequestReview.State.DEEP_REVIEW
+                || !input.headSha().equals(current.baselineCleanSha()) || current.deepCleanSha() != null
+                || JdbcGeneralFeedbackStore.blocking(jdbc, input.pr(), input.headSha())) {
+            throw new ReviewRequestFailure(POLICY_DENIED);
+        }
+        var pr = input.pr();
+        boolean proven = Boolean.TRUE.equals(jdbc.queryForObject("""
+                SELECT EXISTS (
+                    SELECT 1 FROM (
+                        SELECT transition_id, action FROM pr_review_transitions
+                        WHERE (installation_id, repository_id, pr_number) = (?, ?, ?)
+                          AND action IN ('BASELINE_CLEAN', 'UPDATE_HEAD', 'CONFIRM_HEAD')
+                        ORDER BY resulting_version DESC LIMIT 1
+                    ) latest JOIN review_clean_evidence e
+                      ON (e.installation_id, e.repository_id, e.pr_number, e.transition_id) = (?, ?, ?, latest.transition_id)
+                    WHERE latest.action = 'BASELINE_CLEAN' AND e.stage = 'BASELINE' AND e.head_sha = ?
+                )
+                """, Boolean.class, pr.scope().installationId(), pr.scope().repositoryId(), pr.number(),
+                pr.scope().installationId(), pr.scope().repositoryId(), pr.number(), input.headSha()));
+        if (!proven) throw new ReviewRequestFailure(POLICY_DENIED);
     }
 
     /** Only the fenced planned worker resumes a permit; standard callers keep the NOT_SENT tombstone. */
@@ -376,6 +483,7 @@ public final class JdbcReviewRequestStore implements ReviewRequestStore {
             transaction(() -> jdbc.update("""
                     UPDATE review_requests SET state = 'NOT_SENT', completed_at = clock_timestamp()
                     WHERE id = ? AND request_key = ? AND state = ?
+                        AND request_trigger IS DISTINCT FROM 'APPROVED_DEEP_REVIEW'
                     """, id, request.key(), expected.name()));
         } catch (RuntimeException ignored) {
             // Keep the original actionable failure; never weaken the tombstone.
