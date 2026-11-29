@@ -81,6 +81,8 @@ class OpenAiDeepReviewIntegrationTest {
     private int statusCode;
     private Duration delay;
     private String remoteHead;
+    private String remoteBase;
+    private Duration fencedApprovalDelay;
     private boolean approved;
     private final AtomicInteger checks = new AtomicInteger();
     private final AtomicInteger posts = new AtomicInteger();
@@ -104,6 +106,8 @@ class OpenAiDeepReviewIntegrationTest {
         authorization = new RepositoryAuthorization(Set.of(PR.scope()), new JdbcInstallationAuthorization(jdbc));
         lifecycle = new ReviewLifecycle(states, authorization);
         remoteHead = HEAD;
+        remoteBase = BASE;
+        fencedApprovalDelay = Duration.ZERO;
         approved = true;
         statusCode = 200;
         delay = Duration.ZERO;
@@ -288,6 +292,45 @@ class OpenAiDeepReviewIntegrationTest {
     }
 
     @Test
+    void baseChangeWithTheSameHeadRequiresANewCorrelatedBaseline() {
+        var state = approveBaseline();
+        var original = input(state);
+        remoteBase = "c".repeat(40);
+        var retargeted = new DeepReview.Input(PR, remoteBase, HEAD, state.version(), 0, 1,
+                original.diff(), original.context());
+
+        var provider = provider(Duration.ofSeconds(3), () -> {});
+        assertEquals(ReviewRequestFailure.Code.POLICY_DENIED,
+                assertThrows(ReviewRequestFailure.class, () -> provider.review(retargeted)).code());
+        assertEquals(0, posts.get());
+        assertEquals(0, jdbc.queryForObject("SELECT count(*) FROM provider_usage_attempts", Integer.class));
+        assertEquals(BASE, jdbc.queryForObject("SELECT reviewed_base_sha FROM review_clean_evidence", String.class));
+    }
+
+    @Test
+    void headOnlyCorrelatedEvidenceCannotAuthorizeDeepReview() {
+        var input = input(approveBaseline(null));
+        var provider = provider(Duration.ofSeconds(3), () -> {});
+        assertEquals(ReviewRequestFailure.Code.POLICY_DENIED,
+                assertThrows(ReviewRequestFailure.class, () -> provider.review(input)).code());
+        assertEquals(0, posts.get());
+    }
+
+    @Test
+    void preflightThatLeavesTooLittleLockTimeDoesNotSendThePost() {
+        var input = input(approveBaseline());
+        // The fence needs 25 seconds for Responses, five for the final read and two for commit.
+        fencedApprovalDelay = Duration.ofSeconds(14);
+        var result = provider(Duration.ofSeconds(25), () -> {}).review(input);
+
+        assertEquals(GUARD_DENIED, result.status());
+        assertEquals(1, checks.get());
+        assertEquals(0, posts.get());
+        assertEquals("NOT_SENT", ledger("outcome", String.class));
+        assertEquals(0L, ledger("charged_usd_micros", Long.class));
+    }
+
+    @Test
     void staleRemoteHeadAfterSendDropsFindingsAndKeepsUsage() {
         var input = input(approveBaseline());
         var result = provider(Duration.ofSeconds(3), () -> {}, true).review(input);
@@ -449,13 +492,22 @@ class OpenAiDeepReviewIntegrationTest {
     }
 
     private DeepReviewAuthority fixtureAuthority(boolean moveAfterSend) {
+        var approvalChecks = new AtomicInteger();
         return new DeepReviewAuthority() {
             @Override public void requireApproved(DeepReview.Input input, ProviderUsage.Attribution attribution) {
                 if (!approved) throw new ReviewRequestFailure(ReviewRequestFailure.Code.POLICY_DENIED);
+                if (approvalChecks.incrementAndGet() == 2) {
+                    try {
+                        Thread.sleep(fencedApprovalDelay);
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                        throw new ReviewRequestFailure(ReviewRequestFailure.Code.REMOTE_UNAVAILABLE);
+                    }
+                }
             }
-            @Override public Revision current(PullRequestId pr) {
+            @Override public Revision current(PullRequestId pr, Duration timeout) {
                 int reads = checks.incrementAndGet();
-                return new Revision(pr, BASE, moveAfterSend && reads == 2 ? BASE : remoteHead, true, false);
+                return new Revision(pr, remoteBase, moveAfterSend && reads == 2 ? BASE : remoteHead, true, false);
             }
         };
     }
@@ -465,6 +517,10 @@ class OpenAiDeepReviewIntegrationTest {
     }
 
     private PullRequestReview approveBaseline() {
+        return approveBaseline(BASE);
+    }
+
+    private PullRequestReview approveBaseline(String reviewedBaseSha) {
         var current = reviewing();
         var requests = new JdbcReviewRequestStore(jdbc, manager, states);
         var request = new ReviewRequest(PR, HEAD, "BASELINE", "codex", ReviewRequest.Trigger.PR_OPENED, 1, false);
@@ -480,7 +536,8 @@ class OpenAiDeepReviewIntegrationTest {
                 "0".repeat(64), Instant.now(), "COMMENTED", null, null, null, null, null, Severity.UNKNOWN, Feedback.NONE);
         var snapshot = new Snapshot(UUID.randomUUID(), cycle, PR, "github", HEAD, Instant.now(), List.of(review));
         new JdbcReviewEvidenceStore(jdbc, manager).ingest(snapshot, () -> {});
-        var completion = new ReviewOutcome.Completion(run, "R1", ReviewOutcome.Status.COMPLETED, ReviewOutcome.Conclusion.NO_FINDINGS);
+        var completion = new ReviewOutcome.Completion(run, "R1", ReviewOutcome.Status.COMPLETED,
+                ReviewOutcome.Conclusion.NO_FINDINGS, null, reviewedBaseSha);
         var outcomes = new AssessReviewOutcome(new JdbcReviewOutcomeStore(jdbc, states), authorization);
         return outcomes.recordClean(new ReviewOutcome.Assessment(run, current.version(), completion, snapshot.id()),
                 UUID.randomUUID(), CLEAR);

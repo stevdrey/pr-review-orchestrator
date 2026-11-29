@@ -23,6 +23,8 @@ import static io.github.stevdrey.prrevieworchestrator.domain.ReviewRequestFailur
  * Never delete reservations/redrive unknown effects: an absent comment search cannot prove absence.
  */
 public final class JdbcReviewRequestStore implements ReviewRequestStore, DeepReviewRequests {
+    private static final Duration DEEP_DEADLINE = Duration.ofSeconds(45);
+    private static final Duration DEEP_COMMIT_MARGIN = Duration.ofSeconds(2);
     private final JdbcTemplate jdbc;
     private final TransactionTemplate transactions;
     private final TransactionTemplate deepTransactions;
@@ -50,7 +52,7 @@ public final class JdbcReviewRequestStore implements ReviewRequestStore, DeepRev
         transactions.setTimeout(8);
         deepTransactions = new TransactionTemplate(manager);
         deepTransactions.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
-        deepTransactions.setTimeout(45);
+        deepTransactions.setTimeout(Math.toIntExact(DEEP_DEADLINE.toSeconds()));
     }
     private <T> T transaction(Supplier<T> operation) {
         try {
@@ -264,14 +266,17 @@ public final class JdbcReviewRequestStore implements ReviewRequestStore, DeepRev
      * PR and membership locks until the bounded observation returns. Provider usage owns settlement.
      */
     @Override
-    public void sendDeepReview(DeepReview.Input input, UUID id, Runnable authorize, Consumer<Runnable> effect) {
+    public void sendDeepReview(DeepReview.Input input, UUID id, Runnable authorize, Duration effectWindow,
+            Consumer<Runnable> effect) {
         requireIndependentDispatch();
         var request = deepRequest(input);
         var pr = request.pr();
+        long deadline = System.nanoTime() + DEEP_DEADLINE.toNanos();
+        long requiredNanos = effectWindow.plus(DEEP_COMMIT_MARGIN).toNanos();
         try {
             deepTransactions.executeWithoutResult(status -> {
                 try {
-                    PostgresDeadlines.apply(jdbc, Duration.ofSeconds(45));
+                    PostgresDeadlines.apply(jdbc, DEEP_DEADLINE);
                     authorize.run();
                     PostgresLocks.lockPr(jdbc, pr);
                     requireDeepBaseline(input, requireCurrentVisit(request));
@@ -283,7 +288,12 @@ public final class JdbcReviewRequestStore implements ReviewRequestStore, DeepRev
                     if (claimed != 1) throw new ReviewRequestFailure(POLICY_DENIED);
                     Runnable policy = sendPolicyCheck(request, id);
                     policy.run();
-                    effect.accept(policy);
+                    effect.accept(() -> {
+                        policy.run();
+                        if (deadline - System.nanoTime() < requiredNanos) {
+                            throw new ReviewRequestFailure(REMOTE_UNAVAILABLE);
+                        }
+                    });
                 } catch (RuntimeException failure) {
                     throw ReviewRequestFailure.sanitized(failure);
                 }
@@ -315,10 +325,11 @@ public final class JdbcReviewRequestStore implements ReviewRequestStore, DeepRev
                         ORDER BY resulting_version DESC LIMIT 1
                     ) latest JOIN review_clean_evidence e
                       ON (e.installation_id, e.repository_id, e.pr_number, e.transition_id) = (?, ?, ?, latest.transition_id)
-                    WHERE latest.action = 'BASELINE_CLEAN' AND e.stage = 'BASELINE' AND e.head_sha = ?
+                    WHERE latest.action = 'BASELINE_CLEAN' AND e.stage = 'BASELINE'
+                        AND e.head_sha = ? AND e.reviewed_base_sha = ?
                 )
                 """, Boolean.class, pr.scope().installationId(), pr.scope().repositoryId(), pr.number(),
-                pr.scope().installationId(), pr.scope().repositoryId(), pr.number(), input.headSha()));
+                pr.scope().installationId(), pr.scope().repositoryId(), pr.number(), input.headSha(), input.baseSha()));
         if (!proven) throw new ReviewRequestFailure(POLICY_DENIED);
     }
 

@@ -15,6 +15,7 @@ import io.github.stevdrey.prrevieworchestrator.domain.ReviewRequestFailure;
 import io.github.stevdrey.prrevieworchestrator.ports.DeepReviewAuthority;
 import io.github.stevdrey.prrevieworchestrator.ports.DeepReviewProvider;
 import io.github.stevdrey.prrevieworchestrator.ports.DeepReviewRequests;
+import java.time.Duration;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -22,6 +23,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 final class OpenAiDeepReview implements DeepReviewProvider {
     private static final String PROVIDER = "openai";
+    private static final Duration REVISION_TIMEOUT = Duration.ofSeconds(5);
     private final OpenAiResponses responses;
     private final OpenAiReviewPricing pricing;
     private final String billingAccount;
@@ -79,7 +81,7 @@ final class OpenAiDeepReview implements DeepReviewProvider {
             Runnable approve, AtomicReference<OpenAiResponses.Observation> observation) {
         var sending = new AtomicBoolean();
         try {
-            requests.sendDeepReview(input, id, authorize, policy -> {
+            requests.sendDeepReview(input, id, authorize, responses.timeout().plus(REVISION_TIMEOUT), policy -> {
                 approve.run();
                 requireCurrent(input);
                 policy.run(); // Recheck time-dependent rules just before sending.
@@ -107,7 +109,7 @@ final class OpenAiDeepReview implements DeepReviewProvider {
     }
 
     private void requireCurrent(DeepReview.Input input) {
-        var revision = authority.current(input.pr());
+        var revision = authority.current(input.pr(), REVISION_TIMEOUT);
         if (revision == null || !input.pr().equals(revision.pr()) || !revision.open() || revision.draft()) {
             throw new ReviewRequestFailure(ReviewRequestFailure.Code.PR_NOT_READY);
         }

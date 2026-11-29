@@ -69,6 +69,7 @@ final class OpenAiResponses {
     }
 
     int maxOutputTokens() { return maxOutputTokens; }
+    Duration timeout() { return timeout; }
 
     record Observation(DeepReview.Status status, String responseId, List<DeepReview.Finding> findings,
                        Usage usage, Outcome outcome, Reason reason) {
@@ -100,13 +101,14 @@ final class OpenAiResponses {
     }
 
     Observation send(String body, DeepReview.Input input, UUID requestId) {
+        long deadline = System.nanoTime() + timeout.toNanos();
         var request = HttpRequest.newBuilder(endpoint).timeout(timeout).header("Authorization", "Bearer " + apiKey)
                 .header("Content-Type", "application/json").header("X-Client-Request-Id", requestId.toString())
                 .POST(HttpRequest.BodyPublishers.ofString(body)).build();
         var exchange = http.sendAsync(request,
                 HttpResponse.BodyHandlers.limiting(HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8), 512_000));
         try {
-            var response = exchange.get(timeout.toNanos(), TimeUnit.NANOSECONDS);
+            var response = exchange.get(deadline - System.nanoTime(), TimeUnit.NANOSECONDS);
             if (response.statusCode() == 429) return unknown(RATE_LIMITED, Reason.RATE_LIMIT);
             if (response.statusCode() != 200) return unknown(PROVIDER_ERROR, Reason.PROVIDER_ERROR);
             return parse(response.body(), input);
