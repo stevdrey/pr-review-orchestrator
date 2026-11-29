@@ -1,0 +1,6 @@
+start_time_iso,end_time_iso,amount_value,amount_currency,quantity,quantity_unit,line_item
+2026-11-29T00:00:00,2026-11-30T00:00:00,0,usd,0,tokens,"gpt-6-luna, cache writes - 12hr"
+2026-11-29T00:00:00,2026-11-30T00:00:00,0,usd,0,tokens,"gpt-6-luna, cache writes"
+2026-11-29T00:00:00,2026-11-30T00:00:00,0,usd,0,tokens,"gpt-6-luna, cached input"
+2026-11-29T00:00:00,2026-11-30T00:00:00,0.0004338,usd,4338,tokens,"gpt-6-luna, input"
+2026-11-29T00:00:00,2026-11-30T00:00:00,0,usd,0,tokens,"gpt-6-luna, output"

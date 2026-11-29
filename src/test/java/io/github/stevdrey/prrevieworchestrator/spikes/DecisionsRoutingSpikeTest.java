@@ -1,0 +1,98 @@
+package io.github.stevdrey.prrevieworchestrator.spikes;
+
+import static io.github.stevdrey.prrevieworchestrator.spikes.DecisionsRoutingSpike.Kind.COMMENT;
+import static io.github.stevdrey.prrevieworchestrator.spikes.DecisionsRoutingSpike.Route.INFORMATIONAL;
+import static io.github.stevdrey.prrevieworchestrator.spikes.DecisionsRoutingSpike.Route.NEEDS_HUMAN;
+import static org.junit.jupiter.api.Assertions.*;
+
+import io.github.stevdrey.prrevieworchestrator.spikes.DecisionsRoutingSpike.Capture;
+import io.github.stevdrey.prrevieworchestrator.spikes.DecisionsRoutingSpike.Captures;
+import java.math.BigDecimal;
+import java.util.Map;
+import org.junit.jupiter.api.Test;
+import tools.jackson.databind.json.JsonMapper;
+
+class DecisionsRoutingSpikeTest {
+    private final DecisionsRoutingSpike spike = new DecisionsRoutingSpike();
+    private final JsonMapper json = JsonMapper.builder().build();
+
+    @Test
+    void disabledModeUsesExistingNormalizationAndExportsOnlyAmbiguousSyntheticCases() throws Exception {
+        var fixtures = spike.fixtures();
+        assertEquals(fixtures.size(), fixtures.stream().map(DecisionsRoutingSpike.Fixture::id).distinct().count());
+        var report = spike.report(fixtures, null);
+        assertFalse(report.has("assisted"));
+        assertEquals(12, report.at("/rules/COMMENT/needsHuman").intValue());
+        assertEquals(10, report.at("/rules/NEXT_ACTION/needsHuman").intValue());
+        assertEquals(1, report.at("/rules/COMMENT/actualByExpected/ACTIONABLE/ACTIONABLE").intValue());
+        assertEquals(0, report.at("/provider/capturedAttempts").intValue());
+        assertEquals(0, report.at("/provider/observedBilledUsd").intValue());
+
+        var requests = spike.requests(fixtures);
+        assertEquals(22, requests.size());
+        assertEquals("c02", requests.get(0).path("id").asString());
+        assertEquals("gpt-6-luna", requests.get(0).at("/request/model").asString());
+        assertFalse(requests.get(0).path("request").has("expected"));
+    }
+
+    @Test
+    void replayUsesRecommendationsForMetricsOnlyAndSeparatesMissingBillingFromZero() throws Exception {
+        var fixtures = spike.fixtures();
+        var requests = spike.requests(fixtures);
+        var first = requests.get(0); // c02 is a genuine actionable finding.
+        var capture = new Capture(first.path("requestSha256").asString(), new BigDecimal("25.5"),
+                json.readTree(response("INFORMATIONAL", "0.92")));
+        String firstId = first.path("id").asString();
+        var partial = new Captures(Map.of(firstId, capture), BigDecimal.ZERO);
+        var report = spike.report(fixtures, partial);
+
+        assertEquals(12, report.at("/rules/COMMENT/needsHuman").intValue());
+        assertEquals(11, report.at("/assisted/COMMENT/needsHuman").intValue());
+        assertEquals(1, report.at("/assisted/COMMENT/actualByExpected/ACTIONABLE/INFORMATIONAL").intValue());
+        assertEquals(NEEDS_HUMAN, spike.baseline(fixtures.get(1)));
+        assertEquals(25.5, report.at("/provider/latency/p95Ms").doubleValue());
+        assertEquals(92, report.at("/provider/reportedInputTokens").longValue());
+        assertTrue(report.at("/provider/observedBilledUsd").isNull());
+
+        var oneFixture = fixtures.stream().filter(fixture -> fixture.id().equals(firstId)).toList();
+        var complete = new Captures(Map.of(firstId, capture), new BigDecimal("0.0000092"));
+        assertEquals(0.0000092, spike.report(oneFixture, complete).at("/provider/observedBilledUsd").doubleValue());
+    }
+
+    @Test
+    void refusesUnknownChoicesWrongQuestionsAndUncertainAnswers() {
+        var valid = response("INFORMATIONAL", "0.8");
+        assertEquals(INFORMATIONAL, spike.advisory(COMMENT, json.readTree(valid)));
+        for (String invalid : new String[] {
+                response("INFORMATIONAL", "0.79"),
+                response("INFORMATIONAL", "1.1"),
+                response("INFORMATIONAL", "\"1\""),
+                response("GATHER_EVIDENCE", "0.95"),
+                response("MARK_READY_FOR_HUMAN", "1"),
+                valid.replace("advisory_route", "other"),
+                valid.replace("gpt-6-luna", "other-model"),
+                valid.replace("\"type\":\"choice\"", "\"type\":\"refusal\""),
+                "{\"model\":\"gpt-6-luna\",\"answers\":[]}"}) {
+            assertEquals(NEEDS_HUMAN, spike.advisory(COMMENT, json.readTree(invalid)));
+        }
+        assertEquals(NEEDS_HUMAN, spike.advisory(COMMENT, null));
+    }
+
+    @Test
+    void rejectsCapturesForUnknownSkippedOrChangedRequests() throws Exception {
+        var fixtures = spike.fixtures();
+        var unmatched = new Capture("f".repeat(64), BigDecimal.ONE, null);
+        for (String id : new String[] {"z99", "c01", "c02"}) {
+            assertThrows(IllegalArgumentException.class,
+                    () -> spike.report(fixtures, new Captures(Map.of(id, unmatched), null)));
+        }
+    }
+
+    private String response(String choice, String confidence) {
+        return """
+                {"model":"gpt-6-luna","answers":[
+                  {"type":"choice","name":"advisory_route","choice":"%s","confidence":%s}
+                ],"usage":{"input_tokens":92,"output_tokens":0}}
+                """.formatted(choice, confidence);
+    }
+}

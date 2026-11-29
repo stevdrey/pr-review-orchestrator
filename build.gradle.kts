@@ -50,6 +50,14 @@ tasks.withType<Test> {
     systemProperty("test.postgres.image", postgresImage.get())
 }
 
+tasks.register<JavaExec>("decisionsRoutingSpike") {
+    group = "verification"
+    description = "Evaluate advisory review routing on synthetic fixtures without provider calls."
+    classpath = sourceSets.test.get().runtimeClasspath
+    mainClass = "io.github.stevdrey.prrevieworchestrator.spikes.DecisionsRoutingSpike"
+    javaLauncher = javaToolchains.launcherFor(java.toolchain)
+}
+
 tasks.withType<AbstractArchiveTask> {
     isPreserveFileTimestamps = false
     isReproducibleFileOrder = true
