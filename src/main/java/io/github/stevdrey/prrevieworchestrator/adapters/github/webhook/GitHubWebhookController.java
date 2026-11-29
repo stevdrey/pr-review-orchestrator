@@ -11,6 +11,8 @@ import java.util.Collections;
 import java.util.Map;
 import java.util.UUID;
 import java.util.regex.Pattern;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.dao.DataAccessException;
@@ -23,6 +25,7 @@ import org.springframework.web.bind.annotation.RestController;
 @RestController
 @ConditionalOnProperty(prefix = "orchestrator.github.webhook", name = "enabled", havingValue = "true")
 public class GitHubWebhookController {
+    private static final Logger LOG = LoggerFactory.getLogger(GitHubWebhookController.class);
     private static final Pattern DELIVERY_ID = Pattern.compile("[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}");
     private static final Pattern EVENT_TYPE = Pattern.compile("[a-z_]{1,64}");
 
@@ -43,6 +46,7 @@ public class GitHubWebhookController {
 
     @PostMapping("/webhooks/github")
     public ResponseEntity<?> receive(HttpServletRequest request) {
+        long started = System.nanoTime();
         try {
             String contentType = single(request, "Content-Type");
             if (!supportedJson(contentType)
@@ -76,6 +80,8 @@ public class GitHubWebhookController {
             }
             var event = GitHubWebhookPayload.route(type, UUID.fromString(delivery).toString(), root, body, clock);
             var receipt = acceptance.accept(event);
+            LOG.info("event=github_delivery_acknowledged correlation_id={} duplicate={} elapsed_ms={}",
+                    receipt.correlationId(), receipt.duplicate(), (System.nanoTime() - started) / 1_000_000);
             return ResponseEntity.status(receipt.duplicate() ? 200 : 202)
                     .header("X-Correlation-ID", receipt.correlationId().toString())
                     .body(Map.of("status", receipt.duplicate() ? "DUPLICATE" : "ACCEPTED"));

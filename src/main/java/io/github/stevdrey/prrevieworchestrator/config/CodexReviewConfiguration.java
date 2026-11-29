@@ -14,6 +14,7 @@ import io.github.stevdrey.prrevieworchestrator.ports.*;
 import java.time.Clock;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.beans.factory.ObjectProvider;
@@ -34,12 +35,17 @@ public class CodexReviewConfiguration {
     record SandboxSettings(boolean enabled, long installationId, long repositoryId, int prNumber, String head,
                            ReviewRequest.Trigger trigger, long headEpoch) {
         ReviewRequest pinnedRequest(long actorId) {
+            return pinnedRequest(actorId, null);
+        }
+
+        ReviewRequest pinnedRequest(long actorId, UUID sourceDeliveryId) {
             if (trigger == null || trigger == ReviewRequest.Trigger.COMMENT || trigger == ReviewRequest.Trigger.REVIEW
                     || trigger == ReviewRequest.Trigger.PLANNED_REREVIEW) {
                 throw new IllegalArgumentException("Sandbox dispatch requires a supported trigger");
             }
             var pr = new PullRequestId(new RepositoryScope(installationId, repositoryId), prNumber);
-            return new ReviewRequest(pr, head, "BASELINE", "codex", trigger, actorId, false, headEpoch);
+            return new ReviewRequest(pr, head, "BASELINE", "codex", trigger, actorId, false, headEpoch,
+                    null, sourceDeliveryId);
         }
     }
 
@@ -108,11 +114,25 @@ public class CodexReviewConfiguration {
         var adapter = new CodexReviewAdapter(authorization, new JdbcReviewRequestStore(jdbc, manager, states, budget), approval,
                 new GitHubCodexComments(credentials, Clock.systemUTC()), actorId, sandbox.enabled() ? 1 : limit,
                 oneShot ? CodexReviewAdapter.Mode.SANDBOX_OPERATOR : CodexReviewAdapter.Mode.STANDARD);
-        if (!sandbox.enabled()) return adapter;
+        ReviewProvider deliveryBacked = request -> {
+            if (!request.bot() && request.trigger() != ReviewRequest.Trigger.COMMENT
+                    && request.trigger() != ReviewRequest.Trigger.REVIEW && request.sourceDeliveryId() == null) {
+                throw new ReviewRequestFailure(ReviewRequestFailure.Code.UNSUPPORTED_TRIGGER);
+            }
+            return adapter.request(request);
+        };
+        if (!sandbox.enabled()) return deliveryBacked;
         var pinned = sandbox.pinnedRequest(actorId);
         return request -> {
-            if (!pinned.equals(request)) throw new ReviewRequestFailure(ReviewRequestFailure.Code.POLICY_DENIED);
-            return adapter.request(request);
+            ReviewRequest expected;
+            try {
+                expected = oneShot || request.sourceDeliveryId() == null ? pinned
+                        : sandbox.pinnedRequest(actorId, request.sourceDeliveryId());
+            } catch (IllegalArgumentException mismatch) {
+                throw new ReviewRequestFailure(ReviewRequestFailure.Code.POLICY_DENIED);
+            }
+            if (!expected.equals(request)) throw new ReviewRequestFailure(ReviewRequestFailure.Code.POLICY_DENIED);
+            return oneShot ? adapter.request(request) : deliveryBacked.request(request);
         };
     }
     private ReviewProvider plannedProvider(JdbcTemplate jdbc, PlatformTransactionManager manager,

@@ -36,6 +36,7 @@ import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.postgresql.PostgreSQLContainer;
 import org.testcontainers.utility.DockerImageName;
+import org.testcontainers.utility.MountableFile;
 
 @Testcontainers
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
@@ -139,10 +140,10 @@ class DatabaseIntegrationTest {
 
     @Test
     void migrationRecordsAllVersionsAndSecondStartupIsNoOp() throws SQLException {
-        // Spring Boot migrated this fresh container before creating the context. Twenty-four SQL history rows
+        // Spring Boot migrated this fresh container before creating the context. Twenty-five SQL history rows
         // (no BASELINE/SCHEMA row) show Flyway applied each migration rather than adopting a schema.
         String history = "SELECT count(*) FROM flyway_schema_history WHERE version = '1' AND type = 'SQL' AND success";
-        assertEquals(24, count("SELECT count(*) FROM flyway_schema_history"));
+        assertEquals(25, count("SELECT count(*) FROM flyway_schema_history"));
         assertEquals(1, count(history));
         int checksum = count("SELECT checksum FROM flyway_schema_history WHERE version = '1'");
         assertEquals(1, count("SELECT count(*) FROM flyway_schema_history WHERE version = '2' AND type = 'SQL' AND success"));
@@ -164,6 +165,7 @@ class DatabaseIntegrationTest {
         assertEquals(1, count("SELECT count(*) FROM flyway_schema_history WHERE version = '22' AND type = 'SQL' AND success"));
         assertEquals(1, count("SELECT count(*) FROM flyway_schema_history WHERE version = '23' AND type = 'SQL' AND success"));
         assertEquals(1, count("SELECT count(*) FROM flyway_schema_history WHERE version = '24' AND type = 'SQL' AND success"));
+        assertEquals(1, count("SELECT count(*) FROM flyway_schema_history WHERE version = '25' AND type = 'SQL' AND success"));
         assertTrue(flyway.validateWithResult().validationSuccessful);
         assertTrue(flyway.getConfiguration().isCleanDisabled());
         assertThrows(FlywayException.class, flyway::clean);
@@ -177,7 +179,7 @@ class DatabaseIntegrationTest {
                         "--spring.datasource.password=" + POSTGRES.getPassword())) {
             assertTrue(restarted.isRunning());
         }
-        assertEquals(24, count("SELECT count(*) FROM flyway_schema_history"));
+        assertEquals(25, count("SELECT count(*) FROM flyway_schema_history"));
         assertEquals(1, count(history));
         assertEquals(checksum, count("SELECT checksum FROM flyway_schema_history WHERE version = '1'"));
     }
@@ -195,7 +197,7 @@ class DatabaseIntegrationTest {
                     VALUES (?, ?, 'pull_request', 101, 1001, ?, ?, now())
                     """, UUID.randomUUID(), UUID.randomUUID().toString(), "c".repeat(64), UUID.randomUUID());
             var latest = Flyway.configure().dataSource(dataSource).schemas(schema).defaultSchema(schema).load();
-            assertEquals(23, latest.migrate().migrationsExecuted);
+            assertEquals(24, latest.migrate().migrationsExecuted);
             assertTrue(latest.validateWithResult().validationSuccessful);
             assertEquals(1, new JdbcTemplate(dataSource).queryForObject("""
                     SELECT count(*) FROM upgrade_fixture.inbox_events
@@ -220,7 +222,7 @@ class DatabaseIntegrationTest {
                     VALUES ('INBOX', ?, ?, 1, 'RETRY', 'INTERNAL_ERROR')
                     """, work, correlation);
             var latest = Flyway.configure().dataSource(dataSource).schemas(schema).defaultSchema(schema).load();
-            assertEquals(21, latest.migrate().migrationsExecuted);
+            assertEquals(22, latest.migrate().migrationsExecuted);
             assertTrue(latest.validateWithResult().validationSuccessful);
             assertEquals(1, jdbc.queryForObject("""
                     SELECT count(*) FROM dispatch_upgrade_fixture.queue_transitions
@@ -265,7 +267,7 @@ class DatabaseIntegrationTest {
                     VALUES (101, 1001, 7, ?, 0, ?, 'MARK_READY', 1, ?, 'WAITING_FOR_REVIEW')
                     """, transition, HEAD, HEAD);
             var latest = Flyway.configure().dataSource(dataSource).schemas(schema).defaultSchema(schema).load();
-            assertEquals(6, latest.migrate().migrationsExecuted);
+            assertEquals(7, latest.migrate().migrationsExecuted);
             assertEquals(transition, jdbc.queryForObject(
                     "SELECT transition_id FROM event_upgrade_fixture.pr_review_transitions", UUID.class));
             assertEquals(0, jdbc.queryForObject("SELECT count(*) FROM event_upgrade_fixture.pr_domain_events", Integer.class));
@@ -413,6 +415,233 @@ class DatabaseIntegrationTest {
         assertEquals(1, count("SELECT count(*) FROM inbox_events WHERE repository_id IS NULL"));
         assertEquals(1, count("SELECT count(*) FROM inbox_events WHERE installation_id = 303"));
         assertEquals(1, count("SELECT count(*) FROM audit_entries WHERE repository_id IS NULL"));
+    }
+
+    @Test
+    void operatorDashboardRunsInPsqlAgainstTheMigratedDatabase() throws Exception {
+        String dashboardPath = "/tmp/review-observability-dashboard.sql";
+        POSTGRES.copyFileToContainer(MountableFile.forHostPath(
+                "docs/development/review-observability-dashboard.sql"), dashboardPath);
+        var dashboard = POSTGRES.execInContainer("psql", "-X", "-U", POSTGRES.getUsername(),
+                "-d", POSTGRES.getDatabaseName(), "-f", dashboardPath);
+        assertEquals(0, dashboard.getExitCode(), dashboard.getStderr());
+        assertTrue(dashboard.getStdout().contains("p95_processing_ms"));
+        assertTrue(dashboard.getStdout().contains("Operator alerts"));
+    }
+
+    @Test
+    void orphanAlertsFollowTheLatestPolicyForTheWaitingReviewStage() throws SQLException {
+        execute("UPDATE installation_repositories SET enabled = true WHERE installation_id = 101 AND repository_id = 1001");
+        execute("""
+                INSERT INTO pr_review_states (installation_id, repository_id, pr_number, head_sha, state, baseline_clean_sha, created_at)
+                VALUES (101, 1001, 7, ?, 'WAITING_FOR_REVIEW', NULL, now() - interval '2 hours'),
+                       (101, 1001, 8, ?, 'DEEP_REVIEW', ?, now() - interval '2 hours')
+                """, HEAD, HEAD, HEAD);
+        assertEquals(0, orphanAlertCount(), "unconfigured repository");
+
+        appendAlertPolicy(1, "BASELINE", new String[] {"codex"}, 6);
+        assertEquals(1, orphanAlertCount());
+        assertEquals(1, count("""
+                SELECT count(*) FROM operator_review_alerts WHERE alert = 'ORPHANED_REVIEW' AND pr_number = 7
+                """));
+
+        appendAlertPolicy(2, "DEEP", new String[0], 6);
+        assertEquals(0, orphanAlertCount(), "no provider");
+        appendAlertPolicy(3, "DEEP", new String[] {"codex"}, 0);
+        assertEquals(0, orphanAlertCount(), "zero iteration cap");
+
+        appendAlertPolicy(4, "DEEP", new String[] {"codex"}, 6);
+        assertEquals(1, orphanAlertCount());
+        assertEquals(1, count("""
+                SELECT count(*) FROM operator_review_alerts WHERE alert = 'ORPHANED_REVIEW' AND pr_number = 8
+                """));
+    }
+
+    @Test
+    void orphanAlertRespectsExhaustedRepositoryIterationCap() throws SQLException {
+        trackOverdueReview(NEXT_HEAD);
+        appendAlertPolicy(1, "BASELINE", new String[] {"fixture-provider"}, 2);
+        insertAlertRequest("c".repeat(40), 1, "NOT_SENT", null);
+        assertEquals(1, orphanAlertCount());
+
+        UUID command = UUID.randomUUID();
+        insertCommand(command, "unreserved-alert-slot", HEAD);
+        assertEquals(0, orphanAlertCount(), "unreserved command and retained request fill the cap");
+
+        execute("UPDATE outbox_commands SET status = 'CANCELLED', completed_at = now() WHERE id = ?", command);
+        assertEquals(1, orphanAlertCount(), "cancelled command releases its tentative slot");
+    }
+
+    @Test
+    void orphanAlertRespectsLoweredIterationCap() throws SQLException {
+        trackOverdueReview(NEXT_HEAD);
+        appendAlertPolicy(1, "BASELINE", new String[] {"fixture-provider"}, 6);
+        insertAlertRequest(HEAD, 1, "NOT_SENT", null);
+        insertAlertRequest("c".repeat(40), 2, "NOT_SENT", null);
+        assertEquals(1, orphanAlertCount());
+
+        appendAlertPolicy(2, "BASELINE", new String[] {"fixture-provider"}, 2);
+        assertEquals(0, orphanAlertCount());
+    }
+
+    @Test
+    void orphanAlertReturnsWhenIterationCapacityIsRestored() throws SQLException {
+        trackOverdueReview(NEXT_HEAD);
+        appendAlertPolicy(1, "BASELINE", new String[] {"fixture-provider"}, 1);
+        UUID command = UUID.randomUUID();
+        insertCommand(command, "linked-alert-slot", HEAD);
+        insertAlertRequest(HEAD, 1, "ATTEMPTED", command);
+        assertEquals(0, orphanAlertCount());
+
+        appendAlertPolicy(2, "BASELINE", new String[] {"fixture-provider"}, 2);
+        assertEquals(1, orphanAlertCount(), "the linked command and retained request consume one slot");
+    }
+
+    @Test
+    void orphanAlertKeepsStalledCurrentWorkVisibleAtTheIterationCap() throws SQLException {
+        trackOverdueReview(HEAD);
+        appendAlertPolicy(1, "BASELINE", new String[] {"fixture-provider"}, 1);
+        UUID command = UUID.randomUUID();
+        insertCommand(command, "stalled-alert-slot", HEAD);
+        assertEquals(0, orphanAlertCount(), "freshly scheduled work");
+
+        execute("UPDATE outbox_commands SET available_at = now() - interval '2 hours' WHERE id = ?", command);
+        assertEquals(1, orphanAlertCount(), "overdue command owns a slot");
+
+        insertAlertRequest(HEAD, 1, "ATTEMPTED", command);
+        execute("UPDATE outbox_commands SET status = 'DEAD', completed_at = now() WHERE id = ?", command);
+        assertEquals(1, orphanAlertCount(), "overdue request owns a slot");
+
+        appendAlertPolicy(2, "BASELINE", new String[] {"fixture-provider"}, 0);
+        assertEquals(1, orphanAlertCount(), "lowering the cap to zero does not settle an already attempted review");
+    }
+
+    private void trackOverdueReview(String sha) throws SQLException {
+        execute("UPDATE installation_repositories SET enabled = true WHERE installation_id = 101 AND repository_id = 1001");
+        execute("""
+                INSERT INTO pr_review_states (installation_id, repository_id, pr_number, head_sha, state, created_at)
+                VALUES (101, 1001, 7, ?, 'WAITING_FOR_REVIEW', now() - interval '2 hours')
+                """, sha);
+    }
+
+    private void insertAlertRequest(String sha, int iteration, String state, UUID command) throws SQLException {
+        execute("""
+                INSERT INTO review_requests (id, request_key, installation_id, repository_id, pr_number, head_sha,
+                    stage, provider, actor_id, iteration, state, planned_command_id, created_at, completed_at)
+                VALUES (gen_random_uuid(), ?, 101, 1001, 7, ?, 'BASELINE', 'fixture-provider', 1, ?, ?, ?,
+                    now() - interval '2 hours', CASE WHEN ? = 'NOT_SENT' THEN now() - interval '2 hours' END)
+                """, "101/1001/7/" + sha + "/BASELINE/fixture-provider", sha, iteration, state, command, state);
+    }
+
+    private void appendAlertPolicy(int version, String stage, String[] providers, int cap) throws SQLException {
+        execute("""
+                INSERT INTO repository_review_policy_operators (installation_id, repository_id, database_role, actor_id)
+                VALUES (101, 1001, session_user, 1) ON CONFLICT DO NOTHING
+                """);
+        execute("""
+                INSERT INTO repository_review_policy_versions (installation_id, repository_id, version, stages, providers,
+                    require_passing_ci, iteration_cap, held, changed_by, change_kind)
+                VALUES (101, 1001, ?, ARRAY[?]::text[], ?, false, ?, false, 1, 'CONFIGURE')
+                """, version, stage, connection.createArrayOf("text", providers), cap);
+    }
+
+    private int orphanAlertCount() throws SQLException {
+        return count("SELECT count(*) FROM operator_review_alerts WHERE alert = 'ORPHANED_REVIEW'");
+    }
+
+    @Test
+    void observerCanSeeOnlyAllowlistedTerminalReasonsForPoisonInboxAndOutboxWork() throws SQLException {
+        UUID inbox = UUID.randomUUID();
+        UUID outbox = UUID.randomUUID();
+        var unsafe = "private-error-source-fixture";
+        insertEvent(inbox, UUID.randomUUID().toString());
+        insertCommand(outbox, "poison-observability-fixture", HEAD);
+        execute("""
+                UPDATE inbox_events SET status = 'DEAD', attempts = 1, processed_at = now(), last_error_code = ? WHERE id = ?
+                """, unsafe, inbox);
+        execute("""
+                UPDATE outbox_commands SET command_type = 'FIX', status = 'DEAD', attempts = 5,
+                    completed_at = now(), last_error_code = ? WHERE id = ?
+                """, unsafe, outbox);
+        execute("""
+                INSERT INTO queue_transitions (queue, work_id, correlation_id, attempt, outcome, error_code)
+                SELECT 'INBOX', id, correlation_id, attempts, 'DEAD', 'INVALID_EVENT' FROM inbox_events WHERE id = ?
+                UNION ALL
+                SELECT 'OUTBOX', id, correlation_id, attempts, 'DEAD', 'LEASE_EXHAUSTED' FROM outbox_commands WHERE id = ?
+                """, inbox, outbox);
+        execute("CREATE ROLE review_poison_observer_fixture NOLOGIN");
+        execute("GRANT SELECT ON operator_review_alerts TO review_poison_observer_fixture");
+        execute("SET LOCAL ROLE review_poison_observer_fixture");
+        try {
+            assertEquals(1, count("""
+                    SELECT count(*) FROM operator_review_alerts
+                    WHERE alert = 'POISON_EVENT' AND alert_key = ? AND reason = 'INVALID_EVENT'
+                    """, "inbox:" + inbox));
+            assertEquals(1, count("""
+                    SELECT count(*) FROM operator_review_alerts
+                    WHERE alert = 'POISON_EVENT' AND alert_key = ? AND reason = 'LEASE_EXHAUSTED'
+                    """, "command:" + outbox));
+            assertEquals(0, count("SELECT count(*) FROM operator_review_alerts WHERE reason = ?", unsafe));
+            reject("42501", () -> count("SELECT count(*) FROM queue_transitions"));
+        } finally {
+            execute("RESET ROLE");
+        }
+    }
+
+    @Test
+    void operatorViewsExposeSafeEvidenceAndAlertOnlyWhenCurrentReviewWorkIsOverdue() throws SQLException {
+        UUID delivery = UUID.randomUUID();
+        UUID correlation = UUID.randomUUID();
+        UUID command = UUID.randomUUID();
+        var sensitive = "private-fixture-source-and-credential-marker";
+        execute("UPDATE installation_repositories SET enabled = true WHERE installation_id = 101 AND repository_id = 1001");
+        appendAlertPolicy(1, "BASELINE", new String[] {"fixture-provider"}, 6);
+        execute("""
+                INSERT INTO pr_review_states (installation_id, repository_id, pr_number, head_sha, state, created_at)
+                VALUES (101, 1001, 7, ?, 'WAITING_FOR_REVIEW', now() - interval '2 hours')
+                """, HEAD);
+        execute("""
+                INSERT INTO inbox_events (id, delivery_id, event_type, event_action, installation_id, repository_id,
+                    pr_number, head_sha, payload_sha256, correlation_id, verified_at, received_at, status, processed_at, payload_ref)
+                VALUES (?, ?, 'pull_request', 'opened', 101, 1001, 7, ?, ?, ?, now() - interval '5 seconds',
+                    now() - interval '5 seconds', 'DEAD', now(), ?)
+                """, UUID.randomUUID(), delivery.toString(), NEXT_HEAD, "c".repeat(64), correlation, sensitive);
+        insertCommand(command, "observability-fixture", HEAD);
+        execute("UPDATE outbox_commands SET correlation_id = ?, payload_ref = ?, available_at = now() + interval '2 hours' WHERE id = ?",
+                correlation, sensitive, command);
+        UUID finding = insertFinding("REVIEW", null);
+        execute("UPDATE findings SET body_ref = ? WHERE id = ?", sensitive, finding);
+
+        assertEquals(0, count("SELECT count(*) FROM operator_review_alerts WHERE alert = 'ORPHANED_REVIEW'"));
+        execute("UPDATE outbox_commands SET available_at = now() - interval '2 hours' WHERE id = ?", command);
+        assertEquals(1, count("SELECT count(*) FROM operator_review_alerts WHERE alert = 'ORPHANED_REVIEW' AND head_sha = ?", HEAD));
+        execute("UPDATE installation_repositories SET enabled = false WHERE installation_id = 101 AND repository_id = 1001");
+        assertEquals(0, count("SELECT count(*) FROM operator_review_alerts WHERE alert = 'ORPHANED_REVIEW'"));
+
+        execute("CREATE ROLE review_observability_fixture NOLOGIN");
+        execute("GRANT SELECT ON operator_review_actions, operator_review_alerts, operator_github_deliveries, "
+                + "operator_finding_counts TO review_observability_fixture");
+        execute("SET LOCAL ROLE review_observability_fixture");
+        try {
+            assertEquals(1, count("""
+                    SELECT count(*) FROM operator_review_actions
+                    WHERE command_id = ? AND correlation_id = ? AND delivery_id = ? AND head_sha = ? AND delivery_head_sha = ?
+                    """, command, correlation, delivery.toString(), HEAD, NEXT_HEAD));
+            assertEquals(5000, count("SELECT processing_ms FROM operator_github_deliveries WHERE correlation_id = ?", correlation));
+            assertEquals(1, count("""
+                    SELECT count(*) FROM operator_review_alerts WHERE alert = 'POISON_EVENT' AND correlation_id = ? AND reason = 'DEAD'
+                    """, correlation));
+            assertEquals(1, count("SELECT findings FROM operator_finding_counts WHERE cycle_id = ?", cycleId));
+            for (String view : new String[] {"operator_review_actions", "operator_review_alerts",
+                    "operator_github_deliveries", "operator_finding_counts"}) {
+                assertEquals(0, count("SELECT count(*) FROM " + view + " v WHERE row_to_json(v)::text LIKE ?", "%" + sensitive + "%"));
+            }
+            reject("42501", () -> count("SELECT count(*) FROM inbox_events"));
+            reject("42501", () -> count("SELECT count(*) FROM provider_usage_attempts"));
+            reject("42501", () -> execute("UPDATE operator_github_deliveries SET status = 'PENDING' WHERE correlation_id = ?", correlation));
+        } finally {
+            execute("RESET ROLE");
+        }
     }
 
     @Test

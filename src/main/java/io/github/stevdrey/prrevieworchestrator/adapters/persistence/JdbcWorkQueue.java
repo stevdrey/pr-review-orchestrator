@@ -322,9 +322,12 @@ public final class JdbcWorkQueue implements WorkQueue {
     }
 
     private void finishCommand(Lease lease, Outcome outcome) {
-        if (outcome == Outcome.DEFERRED) defer(lease);
-        else if (outcome == Outcome.POLICY_DENIED) finish(lease, Outcome.CANCELLED.name(), ErrorCode.POLICY_DENIED);
-        else finish(lease, outcome.name(), null);
+        switch (outcome) {
+            case DEFERRED -> defer(lease);
+            case POLICY_DENIED -> finish(lease, Outcome.CANCELLED.name(), ErrorCode.POLICY_DENIED);
+            case BUDGET_EXHAUSTED -> finish(lease, Outcome.CANCELLED.name(), ErrorCode.BUDGET_EXHAUSTED);
+            default -> finish(lease, outcome.name(), null);
+        }
     }
 
     /** Quiet hours return a provably unsent command to PENDING until the window ends. Attempts are never reset. */

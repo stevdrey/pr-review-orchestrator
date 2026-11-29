@@ -3,6 +3,7 @@ package io.github.stevdrey.prrevieworchestrator.adapters.persistence;
 import io.github.stevdrey.prrevieworchestrator.domain.ReviewRequest;
 import io.github.stevdrey.prrevieworchestrator.domain.ReviewRequestFailure;
 import org.springframework.jdbc.core.JdbcTemplate;
+import static io.github.stevdrey.prrevieworchestrator.domain.ReviewRequestFailure.Code.BUDGET_EXHAUSTED;
 import static io.github.stevdrey.prrevieworchestrator.domain.ReviewRequestFailure.Code.POLICY_DENIED;
 
 /** Local hard limits and conservative holds for an isolated sandbox database. */
@@ -57,6 +58,12 @@ public final class JdbcSandboxCodexBudget {
                 UPDATE sandbox_codex_budget_limits SET reserved = reserved + ?
                 WHERE scope_key = ? AND usage_unit = ? AND capacity = ? AND capacity - reserved >= ?
                 """, terms.maxPerRequest(), key, terms.usageUnit(), capacity, terms.maxPerRequest());
-        if (changed != 1) throw new ReviewRequestFailure(POLICY_DENIED);
+        if (changed != 1) {
+            boolean exhausted = Boolean.TRUE.equals(jdbc.queryForObject("""
+                    SELECT EXISTS (SELECT 1 FROM sandbox_codex_budget_limits
+                        WHERE scope_key = ? AND usage_unit = ? AND capacity = ? AND capacity - reserved < ?)
+                    """, Boolean.class, key, terms.usageUnit(), capacity, terms.maxPerRequest()));
+            throw new ReviewRequestFailure(exhausted ? BUDGET_EXHAUSTED : POLICY_DENIED);
+        }
     }
 }

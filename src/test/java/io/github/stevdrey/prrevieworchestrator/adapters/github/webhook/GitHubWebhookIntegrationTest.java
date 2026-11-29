@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
 import io.github.stevdrey.prrevieworchestrator.PrReviewOrchestratorApplication;
+import io.github.stevdrey.prrevieworchestrator.adapters.persistence.RepositoryPolicyFixtures;
 import java.io.ByteArrayInputStream;
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -22,9 +23,12 @@ import java.util.concurrent.CompletableFuture;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.DynamicPropertyRegistry;
@@ -82,8 +86,12 @@ class GitHubWebhookIntegrationTest {
     }
 
     @Test
-    void signedDeliveryCommitsOnlyMetadataBeforeAcknowledgement() throws Exception {
-        byte[] body = pullRequest("opened", HEAD);
+    @ExtendWith(OutputCaptureExtension.class)
+    void signedDeliveryCommitsOnlyMetadataBeforeAcknowledgement(CapturedOutput output) throws Exception {
+        String privateBody = "proprietary-source-fixture-marker";
+        byte[] body = new String(pullRequest("opened", HEAD), StandardCharsets.UTF_8)
+                .stripTrailing().replaceFirst("}$", ",\"body\":\"" + privateBody + "\"}")
+                .getBytes(StandardCharsets.UTF_8);
         String delivery = UUID.randomUUID().toString();
         var response = send("pull_request", delivery, body);
         assertEquals(202, response.statusCode(), response.body());
@@ -96,7 +104,70 @@ class GitHubWebhookIntegrationTest {
                 .containsEntry("payload_sha256", HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(body)));
         assertThat(row.get("verified_at")).isNotNull();
         assertEquals(row.get("correlation_id").toString(), response.headers().firstValue("X-Correlation-ID").orElseThrow());
+        assertThat(output.getAll()).contains("event=github_delivery_acknowledged correlation_id="
+                        + row.get("correlation_id") + " duplicate=false elapsed_ms=")
+                .doesNotContain(privateBody, SECRET, GitHubWebhookSecurityTest.sign(SECRET, body));
         assertEquals(0, count("outbox_commands"));
+    }
+
+    @Test
+    void orphanAlertFollowsSignedCloseDraftAndReopenObservations() throws Exception {
+        trackOverdueReview();
+        assertEquals(1, orphanAlerts());
+
+        // Closing a PR suppresses its alert even if the local review state tracks an older head.
+        String close = sendLifecycle("closed", "b".repeat(40), false, "2026-11-28T10:01:00Z");
+        jdbc.update("UPDATE inbox_events SET status = 'PROCESSED', processed_at = now() WHERE delivery_id = ?", close);
+        assertEquals(0, orphanAlerts());
+
+        sendLifecycle("reopened", HEAD, false, "2026-11-28T10:02:00Z");
+        assertEquals(1, orphanAlerts());
+        sendLifecycle("closed", HEAD, false, "2026-11-28T10:00:00Z");
+        assertEquals(1, orphanAlerts(), "an older close delivered late must not undo the reopen");
+
+        sendLifecycle("converted_to_draft", HEAD, true, "2026-11-28T10:03:00Z");
+        assertEquals(0, orphanAlerts());
+        sendLifecycle("closed", HEAD, true, "2026-11-28T10:04:00Z");
+        sendLifecycle("reopened", HEAD, true, "2026-11-28T10:05:00Z");
+        assertEquals(0, orphanAlerts(), "a reopened draft still cannot be reviewed");
+
+        sendLifecycle("ready_for_review", HEAD, false, "2026-11-28T10:06:00Z");
+        assertEquals(1, orphanAlerts());
+        assertEquals("WAITING_FOR_REVIEW", jdbc.queryForObject("SELECT state FROM pr_review_states", String.class));
+    }
+
+    @Test
+    void orphanAlertFallsBackToAcceptedLifecycleOrderWhenProviderMetadataIsAbsent() throws Exception {
+        trackOverdueReview();
+        assertEquals(202, send("pull_request", UUID.randomUUID().toString(), pullRequest("converted_to_draft", HEAD)).statusCode());
+        assertEquals(0, orphanAlerts());
+        assertEquals(202, send("pull_request", UUID.randomUUID().toString(), pullRequest("ready_for_review", HEAD)).statusCode());
+        assertEquals(1, orphanAlerts());
+    }
+
+    private void trackOverdueReview() {
+        RepositoryPolicyFixtures.allowReviews(jdbc, "codex");
+        jdbc.update("""
+                INSERT INTO pr_review_states (installation_id, repository_id, pr_number, head_sha, state, created_at)
+                VALUES (101, 1001, 7, ?, 'WAITING_FOR_REVIEW', now() - interval '2 hours')
+                """, HEAD);
+    }
+
+    private int orphanAlerts() {
+        return jdbc.queryForObject("""
+                SELECT count(*) FROM operator_review_alerts
+                WHERE alert = 'ORPHANED_REVIEW' AND installation_id = 101 AND repository_id = 1001 AND pr_number = 7
+                """, Integer.class);
+    }
+
+    private String sendLifecycle(String action, String head, boolean draft, String updatedAt) throws Exception {
+        String delivery = UUID.randomUUID().toString();
+        byte[] body = """
+                {"action":"%s","number":7,"installation":{"id":101},"repository":{"id":1001},
+                 "pull_request":{"number":7,"head":{"sha":"%s"},"draft":%b,"updated_at":"%s"}}
+                """.formatted(action, head, draft, updatedAt).getBytes(StandardCharsets.UTF_8);
+        assertEquals(202, send("pull_request", delivery, body).statusCode());
+        return delivery;
     }
 
     @Test

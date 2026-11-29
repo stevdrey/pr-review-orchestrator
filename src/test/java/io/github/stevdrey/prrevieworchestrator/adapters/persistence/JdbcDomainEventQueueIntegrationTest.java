@@ -15,7 +15,9 @@ import io.github.stevdrey.prrevieworchestrator.domain.RepositoryScope;
 import io.github.stevdrey.prrevieworchestrator.domain.ReviewConflict;
 import io.github.stevdrey.prrevieworchestrator.domain.ReviewTransition;
 import io.github.stevdrey.prrevieworchestrator.domain.ReviewTransition.Ci;
+import io.github.stevdrey.prrevieworchestrator.ports.DomainEventPublisher.Outcome;
 import io.github.stevdrey.prrevieworchestrator.ports.DomainEventQueue.Claim;
+import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
@@ -28,6 +30,8 @@ import java.util.concurrent.TimeoutException;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
@@ -357,14 +361,54 @@ class JdbcDomainEventQueueIntegrationTest {
     void lostWorkersConsumeADurableAttemptAndTheFinalExpiredLeaseIsTerminal() {
         subscribe(SUBSCRIBER, SCOPE, null);
         lifecycle.apply(PR, ready());
+        ageTransition();
         for (int attempt = 1; attempt <= 5; attempt++) {
             assertEquals(attempt, queue.claim().orElseThrow().attempt());
             expire();
         }
         assertTrue(queue.claim().isEmpty());
         assertDelivery("DEAD", 5, "LEASE_EXPIRED");
+        var since = assertDeadLetterAlert("LEASE_EXPIRED");
         expire();
         assertTrue(queue.claim().isEmpty());
+        assertEquals(since, assertDeadLetterAlert("LEASE_EXPIRED"));
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = Outcome.class, names = {"REJECTED", "RETRY"})
+    void subscriptionPoisonAlertUsesTerminalSettlementTime(Outcome outcome) {
+        subscribe(SUBSCRIBER, SCOPE, null);
+        lifecycle.apply(PR, ready());
+        ageTransition();
+        int terminalAttempt = outcome == REJECTED ? 1 : 5;
+        for (int attempt = 1; attempt <= terminalAttempt; attempt++) {
+            var claim = queue.claim().orElseThrow();
+            assertEquals(attempt, claim.attempt());
+            queue.deliver(claim, authorization::requireAuthorized, (id, fingerprint, event) -> outcome);
+            if (attempt < terminalAttempt) {
+                assertNull(jdbc.queryForObject("SELECT dead_lettered_at FROM pr_event_deliveries", OffsetDateTime.class));
+                expire();
+            }
+        }
+        assertDelivery("DEAD", terminalAttempt, outcome.name());
+        assertDeadLetterAlert(outcome.name());
+    }
+
+    private void ageTransition() {
+        jdbc.update("UPDATE pr_review_transitions SET occurred_at = clock_timestamp() - interval '2 days'");
+    }
+
+    private OffsetDateTime assertDeadLetterAlert(String outcome) {
+        var since = jdbc.queryForObject("""
+                SELECT since FROM operator_review_alerts
+                WHERE alert = 'POISON_EVENT' AND alert_key LIKE 'subscription:%' AND reason = ?
+                """, OffsetDateTime.class, outcome);
+        assertNotNull(since);
+        assertEquals(since, jdbc.queryForObject("SELECT dead_lettered_at FROM pr_event_deliveries", OffsetDateTime.class));
+        var dayAfterTransition = jdbc.queryForObject(
+                "SELECT occurred_at + interval '1 day' FROM pr_review_transitions", OffsetDateTime.class);
+        assertTrue(since.isAfter(dayAfterTransition));
+        return since;
     }
 
     private ReviewTransition ready() {
