@@ -6,6 +6,7 @@ import static org.mockito.Mockito.*;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.PlatformTransactionManager;
 import io.github.stevdrey.prrevieworchestrator.config.CodexReviewConfiguration;
@@ -118,6 +119,25 @@ class CodexReviewConfigurationTest {
                         assertEquals(ReviewRequestFailure.Code.POLICY_DENIED, failure.code());
                     }
                     verifyNoInteractions(approval, credentials, app.getBean(PlatformTransactionManager.class));
+                });
+    }
+
+    @Test void sandboxRejectsIncompatibleDeliveryBackedRequestWithPolicyDenied() {
+        var credentials = mock(CodexUserCredentials.class);
+        var approval = mock(CodexApproval.class);
+        sandbox().withPropertyValues("orchestrator.codex.sandbox.trigger=SANDBOX_OPERATOR",
+                        "orchestrator.codex.sandbox.one-shot-enabled=false")
+                .withBean(CodexUserCredentials.class, () -> credentials)
+                .withBean(CodexApproval.class, () -> approval).run(app -> {
+                    assertThat(app).hasNotFailed().hasSingleBean(ReviewProvider.class);
+                    var jdbc = app.getBean(JdbcTemplate.class);
+                    clearInvocations(jdbc);
+                    var request = new ReviewRequest(PR, HEAD, "BASELINE", "codex", ReviewRequest.Trigger.PR_OPENED,
+                            42, false, 1, null, UUID.randomUUID());
+                    var denied = assertThrows(ReviewRequestFailure.class, () -> app.getBean(ReviewProvider.class).request(request));
+                    assertEquals(ReviewRequestFailure.Code.POLICY_DENIED, denied.code());
+                    verifyNoInteractions(jdbc, app.getBean(PlatformTransactionManager.class),
+                            app.getBean(RepositoryAuthorization.class), approval, credentials);
                 });
     }
 

@@ -457,6 +457,82 @@ class DatabaseIntegrationTest {
                 """));
     }
 
+    @Test
+    void orphanAlertRespectsExhaustedRepositoryIterationCap() throws SQLException {
+        trackOverdueReview(NEXT_HEAD);
+        appendAlertPolicy(1, "BASELINE", new String[] {"fixture-provider"}, 2);
+        insertAlertRequest("c".repeat(40), 1, "NOT_SENT", null);
+        assertEquals(1, orphanAlertCount());
+
+        UUID command = UUID.randomUUID();
+        insertCommand(command, "unreserved-alert-slot", HEAD);
+        assertEquals(0, orphanAlertCount(), "unreserved command and retained request fill the cap");
+
+        execute("UPDATE outbox_commands SET status = 'CANCELLED', completed_at = now() WHERE id = ?", command);
+        assertEquals(1, orphanAlertCount(), "cancelled command releases its tentative slot");
+    }
+
+    @Test
+    void orphanAlertRespectsLoweredIterationCap() throws SQLException {
+        trackOverdueReview(NEXT_HEAD);
+        appendAlertPolicy(1, "BASELINE", new String[] {"fixture-provider"}, 6);
+        insertAlertRequest(HEAD, 1, "NOT_SENT", null);
+        insertAlertRequest("c".repeat(40), 2, "NOT_SENT", null);
+        assertEquals(1, orphanAlertCount());
+
+        appendAlertPolicy(2, "BASELINE", new String[] {"fixture-provider"}, 2);
+        assertEquals(0, orphanAlertCount());
+    }
+
+    @Test
+    void orphanAlertReturnsWhenIterationCapacityIsRestored() throws SQLException {
+        trackOverdueReview(NEXT_HEAD);
+        appendAlertPolicy(1, "BASELINE", new String[] {"fixture-provider"}, 1);
+        UUID command = UUID.randomUUID();
+        insertCommand(command, "linked-alert-slot", HEAD);
+        insertAlertRequest(HEAD, 1, "ATTEMPTED", command);
+        assertEquals(0, orphanAlertCount());
+
+        appendAlertPolicy(2, "BASELINE", new String[] {"fixture-provider"}, 2);
+        assertEquals(1, orphanAlertCount(), "the linked command and retained request consume one slot");
+    }
+
+    @Test
+    void orphanAlertKeepsStalledCurrentWorkVisibleAtTheIterationCap() throws SQLException {
+        trackOverdueReview(HEAD);
+        appendAlertPolicy(1, "BASELINE", new String[] {"fixture-provider"}, 1);
+        UUID command = UUID.randomUUID();
+        insertCommand(command, "stalled-alert-slot", HEAD);
+        assertEquals(0, orphanAlertCount(), "freshly scheduled work");
+
+        execute("UPDATE outbox_commands SET available_at = now() - interval '2 hours' WHERE id = ?", command);
+        assertEquals(1, orphanAlertCount(), "overdue command owns a slot");
+
+        insertAlertRequest(HEAD, 1, "ATTEMPTED", command);
+        execute("UPDATE outbox_commands SET status = 'DEAD', completed_at = now() WHERE id = ?", command);
+        assertEquals(1, orphanAlertCount(), "overdue request owns a slot");
+
+        appendAlertPolicy(2, "BASELINE", new String[] {"fixture-provider"}, 0);
+        assertEquals(1, orphanAlertCount(), "lowering the cap to zero does not settle an already attempted review");
+    }
+
+    private void trackOverdueReview(String sha) throws SQLException {
+        execute("UPDATE installation_repositories SET enabled = true WHERE installation_id = 101 AND repository_id = 1001");
+        execute("""
+                INSERT INTO pr_review_states (installation_id, repository_id, pr_number, head_sha, state, created_at)
+                VALUES (101, 1001, 7, ?, 'WAITING_FOR_REVIEW', now() - interval '2 hours')
+                """, sha);
+    }
+
+    private void insertAlertRequest(String sha, int iteration, String state, UUID command) throws SQLException {
+        execute("""
+                INSERT INTO review_requests (id, request_key, installation_id, repository_id, pr_number, head_sha,
+                    stage, provider, actor_id, iteration, state, planned_command_id, created_at, completed_at)
+                VALUES (gen_random_uuid(), ?, 101, 1001, 7, ?, 'BASELINE', 'fixture-provider', 1, ?, ?, ?,
+                    now() - interval '2 hours', CASE WHEN ? = 'NOT_SENT' THEN now() - interval '2 hours' END)
+                """, "101/1001/7/" + sha + "/BASELINE/fixture-provider", sha, iteration, state, command, state);
+    }
+
     private void appendAlertPolicy(int version, String stage, String[] providers, int cap) throws SQLException {
         execute("""
                 INSERT INTO repository_review_policy_operators (installation_id, repository_id, database_role, actor_id)

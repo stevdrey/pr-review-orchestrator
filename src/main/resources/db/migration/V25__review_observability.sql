@@ -124,7 +124,7 @@ CREATE VIEW operator_provider_usage AS
 CREATE VIEW operator_provider_reports AS
     SELECT a.invocation_id, a.ordinal, a.installation_id, a.repository_id, a.pr_number, a.head_sha,
         a.provider, a.model, r.report_sequence, r.recorded_at, r.outcome, r.reason,
-        r.exceeds_bound, r.reconciliation_conflict
+        r.input_tokens, r.output_tokens, r.usd_micros, r.exceeds_bound, r.reconciliation_conflict
     FROM provider_usage_reports r JOIN provider_usage_attempts a USING (invocation_id, ordinal);
 
 CREATE VIEW operator_provider_denials AS
@@ -175,12 +175,54 @@ CREATE VIEW operator_orphaned_reviews AS
         WHERE (v.installation_id, v.repository_id, v.pr_number) = (s.installation_id, s.repository_id, s.pr_number)
             AND v.action IN ('UPDATE_HEAD', 'CONFIRM_HEAD')
     ) visit
+    CROSS JOIN LATERAL (
+        SELECT CASE WHEN s.state = 'DEEP_REVIEW' THEN 'DEEP' ELSE 'BASELINE' END AS stage
+    ) target
+    CROSS JOIN LATERAL (
+        SELECT COALESCE(max(r.iteration), 0) AS used,
+            COALESCE(bool_or(w.current_work), false) AS has_current_work,
+            COALESCE(bool_or(w.current_work AND COALESCE(r.completed_at, r.created_at)
+                > statement_timestamp() - interval '1 hour'), false) AS has_recent_work
+        FROM review_requests r
+        CROSS JOIN LATERAL (
+            SELECT r.head_sha = s.head_sha AND r.head_epoch = visit.epoch
+                AND r.stage = target.stage AND r.state <> 'NOT_SENT' AS current_work
+        ) w
+        WHERE (r.installation_id, r.repository_id, r.pr_number) = (s.installation_id, s.repository_id, s.pr_number)
+    ) requests
+    CROSS JOIN LATERAL (
+        -- Mirror JdbcRepositoryPolicy.occupied: count uncancelled commands only while no
+        -- retained reservation for their target already occupies a slot.
+        SELECT count(*) FILTER (WHERE o.status <> 'CANCELLED' AND NOT EXISTS (
+                SELECT 1 FROM review_requests r
+                WHERE (r.installation_id, r.repository_id, r.pr_number, r.head_sha, r.stage, r.provider)
+                    = (c.installation_id, c.repository_id, c.pr_number, o.expected_head_sha, c.stage, o.target_provider)
+            )) AS unreserved,
+            COALESCE(bool_or(w.current_work), false) AS has_current_work,
+            COALESCE(bool_or(w.current_work AND (
+                    (o.status = 'PENDING' AND o.attempts < o.max_attempts
+                        AND o.available_at > statement_timestamp() - interval '1 hour')
+                    OR (o.status = 'PROCESSING' AND o.locked_until > statement_timestamp())
+                    OR (o.status = 'SUCCEEDED' AND o.completed_at > statement_timestamp() - interval '1 hour')
+                )), false) AS has_recent_work
+        FROM outbox_commands o JOIN review_cycles c ON c.id = o.review_cycle_id
+        CROSS JOIN LATERAL (
+            SELECT o.expected_head_sha = s.head_sha AND c.stage = target.stage
+                AND (o.planned_head_epoch IS NULL OR o.planned_head_epoch = visit.epoch)
+                AND o.status IN ('PENDING', 'PROCESSING', 'SUCCEEDED') AS current_work
+        ) w
+        WHERE (c.installation_id, c.repository_id, c.pr_number) = (s.installation_id, s.repository_id, s.pr_number)
+            AND o.command_type = 'REQUEST_REVIEW'
+    ) commands
     WHERE i.status = 'ACTIVE' AND m.enabled AND NOT p.held
-        AND p.iteration_cap > 0 AND cardinality(p.providers) > 0
-        AND (CASE WHEN s.state = 'DEEP_REVIEW' THEN 'DEEP' ELSE 'BASELINE' END) = ANY (p.stages)
+        AND cardinality(p.providers) > 0
+        AND target.stage = ANY (p.stages)
         AND COALESCE(lifecycle.reviewable, true)
         AND (s.state IN ('WAITING_FOR_REVIEW', 'REVIEWING') OR (s.state = 'DEEP_REVIEW' AND s.deep_clean_sha IS NULL))
         AND COALESCE(t.occurred_at, s.created_at) <= statement_timestamp() - interval '1 hour'
+        AND NOT requests.has_recent_work AND NOT commands.has_recent_work
+        -- A full cap blocks new work. An overdue current-stage request or command owns a slot.
+        AND (requests.has_current_work OR commands.has_current_work OR requests.used < p.iteration_cap - commands.unreserved)
         AND NOT EXISTS (
             SELECT 1 FROM inbox_events e
             WHERE (e.installation_id, e.repository_id, e.pr_number, e.head_sha)
@@ -190,26 +232,6 @@ CREATE VIEW operator_orphaned_reviews AS
                 AND ((e.status = 'PENDING' AND e.attempts < e.max_attempts
                         AND e.available_at > statement_timestamp() - interval '1 hour')
                     OR (e.status = 'PROCESSING' AND e.locked_until > statement_timestamp()))
-        )
-        AND NOT EXISTS (
-            SELECT 1 FROM outbox_commands o JOIN review_cycles c ON c.id = o.review_cycle_id
-            WHERE (o.installation_id, o.repository_id, c.pr_number, o.expected_head_sha)
-                = (s.installation_id, s.repository_id, s.pr_number, s.head_sha)
-                AND o.command_type = 'REQUEST_REVIEW'
-                AND c.stage = CASE WHEN s.state = 'DEEP_REVIEW' THEN 'DEEP' ELSE 'BASELINE' END
-                AND (o.planned_head_epoch IS NULL OR o.planned_head_epoch = visit.epoch)
-                AND ((o.status = 'PENDING' AND o.attempts < o.max_attempts
-                        AND o.available_at > statement_timestamp() - interval '1 hour')
-                    OR (o.status = 'PROCESSING' AND o.locked_until > statement_timestamp())
-                    OR (o.status = 'SUCCEEDED' AND o.completed_at > statement_timestamp() - interval '1 hour'))
-        )
-        AND NOT EXISTS (
-            SELECT 1 FROM review_requests r
-            WHERE (r.installation_id, r.repository_id, r.pr_number, r.head_sha, r.head_epoch)
-                = (s.installation_id, s.repository_id, s.pr_number, s.head_sha, visit.epoch)
-                AND r.stage = CASE WHEN s.state = 'DEEP_REVIEW' THEN 'DEEP' ELSE 'BASELINE' END
-                AND r.state <> 'NOT_SENT'
-                AND COALESCE(r.completed_at, r.created_at) > statement_timestamp() - interval '1 hour'
         );
 
 CREATE VIEW operator_review_alerts AS

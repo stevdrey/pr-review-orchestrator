@@ -101,6 +101,38 @@ class ProviderBudgetIntegrationTest {
                 """, Integer.class, uncertain.invocationId(), SHA));
     }
 
+    @Test void observerCanInspectConflictingUsageWithoutLedgerAccess() {
+        limits(100, 100, 100, 100, 100);
+        var budget = budget();
+        var attempt = attempt(FIRST, 7, "model-a", 40, 40);
+        assertTrue(budget.reserveForDispatch(attempt));
+        budget.reconcile(attempt, report(Outcome.SUCCEEDED, Reason.COMPLETED, 10L, 10L, 20L));
+        denies(REPORT_CONFLICT, () -> budget.reconcile(attempt,
+                report(Outcome.UNKNOWN, Reason.USAGE_UNAVAILABLE, 12L, null, 50L)));
+
+        new TransactionTemplate(manager).executeWithoutResult(tx -> {
+            jdbc.execute("CREATE ROLE conflicting_usage_observer_fixture NOLOGIN");
+            jdbc.execute("GRANT SELECT ON operator_provider_reports, operator_provider_usage TO conflicting_usage_observer_fixture");
+            jdbc.execute("SET LOCAL ROLE conflicting_usage_observer_fixture");
+            var observed = jdbc.queryForMap("""
+                    SELECT input_tokens, output_tokens, usd_micros, exceeds_bound
+                    FROM operator_provider_reports WHERE invocation_id = ? AND reconciliation_conflict
+                    """, attempt.invocationId());
+            assertEquals(12L, observed.get("input_tokens"));
+            assertNull(observed.get("output_tokens"));
+            assertEquals(50L, observed.get("usd_micros"));
+            assertEquals(true, observed.get("exceeds_bound"));
+            assertEquals(1, jdbc.queryForObject("""
+                    SELECT count(*) FROM operator_provider_usage WHERE pr_number = 7 AND charged_usd_micros = 20
+                    """, Integer.class));
+            assertFalse(jdbc.queryForObject("""
+                    SELECT has_any_column_privilege('provider_usage_reports', 'SELECT')
+                        OR has_any_column_privilege('provider_usage_attempts', 'SELECT')
+                    """, Boolean.class));
+            tx.setRollbackOnly();
+        });
+    }
+
     @Test void globalRaceSharesATokenAndMoneyCapAcrossProvidersAndInstallations() throws Exception {
         limits(30, 70, 100, 100, 100);
         var start = new CountDownLatch(1);
