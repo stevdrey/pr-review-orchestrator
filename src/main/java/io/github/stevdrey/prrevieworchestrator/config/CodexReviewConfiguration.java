@@ -124,8 +124,13 @@ public class CodexReviewConfiguration {
         if (!sandbox.enabled()) return deliveryBacked;
         var pinned = sandbox.pinnedRequest(actorId);
         return request -> {
-            var expected = oneShot || request.sourceDeliveryId() == null ? pinned
-                    : sandbox.pinnedRequest(actorId, request.sourceDeliveryId());
+            ReviewRequest expected;
+            try {
+                expected = oneShot || request.sourceDeliveryId() == null ? pinned
+                        : sandbox.pinnedRequest(actorId, request.sourceDeliveryId());
+            } catch (IllegalArgumentException mismatch) {
+                throw new ReviewRequestFailure(ReviewRequestFailure.Code.POLICY_DENIED);
+            }
             if (!expected.equals(request)) throw new ReviewRequestFailure(ReviewRequestFailure.Code.POLICY_DENIED);
             return oneShot ? adapter.request(request) : deliveryBacked.request(request);
         };

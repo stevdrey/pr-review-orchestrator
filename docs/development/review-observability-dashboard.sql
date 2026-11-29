@@ -30,6 +30,8 @@ FROM operator_review_transitions
 WHERE occurred_at >= now() - interval '24 hours'
 GROUP BY action, resulting_state
 ORDER BY action, resulting_state;
+
+\echo 'Dispatch errors | Last 24 hours'
 SELECT provider, error_code, count(*) AS attempts
 FROM operator_review_attempts
 WHERE occurred_at >= now() - interval '24 hours' AND error_code IS NOT NULL
@@ -57,6 +59,8 @@ SELECT alert, count(*) AS alerts, min(since) AS oldest
 FROM operator_review_alerts
 GROUP BY alert
 ORDER BY alert;
+
+\echo 'Recent operator alerts | Latest 50'
 SELECT alert, alert_key, installation_id, repository_id, pr_number, head_sha, correlation_id, since, reason
 FROM operator_review_alerts
 ORDER BY since DESC NULLS LAST, alert_key
