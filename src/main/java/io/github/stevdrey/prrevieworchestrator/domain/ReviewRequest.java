@@ -6,7 +6,10 @@ import java.util.UUID;
 /** Trusted caller supplies verified event or sandbox operator metadata. */
 public record ReviewRequest(PullRequestId pr, String headSha, String stage, String provider,
         Trigger trigger, long senderId, boolean bot, long headEpoch, UUID plannedCommandId, UUID sourceDeliveryId) {
-    public enum Trigger { PR_OPENED, PR_READY, PR_SYNCHRONIZE, PR_REOPENED, SANDBOX_OPERATOR, PLANNED_REREVIEW, COMMENT, REVIEW }
+    public enum Trigger {
+        PR_OPENED, PR_READY, PR_SYNCHRONIZE, PR_REOPENED, SANDBOX_OPERATOR, PLANNED_REREVIEW,
+        COMMENT, REVIEW, APPROVED_DEEP_REVIEW
+    }
 
     public ReviewRequest(PullRequestId pr, String headSha, String stage, String provider,
             Trigger trigger, long senderId, boolean bot, long headEpoch, UUID plannedCommandId) {
@@ -27,6 +30,8 @@ public record ReviewRequest(PullRequestId pr, String headSha, String stage, Stri
         Objects.requireNonNull(trigger);
         CommitSha.require(headSha);
         if ((plannedCommandId != null) != (trigger == Trigger.PLANNED_REREVIEW)
+                || trigger == Trigger.APPROVED_DEEP_REVIEW
+                    && (bot || sourceDeliveryId != null || !"DEEP".equals(stage) || !"openai".equals(provider))
                 || sourceDeliveryId != null && (plannedCommandId != null || trigger == Trigger.SANDBOX_OPERATOR
                     || trigger == Trigger.COMMENT || trigger == Trigger.REVIEW)
                 || senderId <= 0 || headEpoch < 0 || stage == null || !stage.matches("[A-Z_]{1,32}")

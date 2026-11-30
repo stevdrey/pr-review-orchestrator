@@ -82,6 +82,9 @@ public final class AssessReviewOutcome {
         if (assessment.completion() != null && assessment.completion().codexProvenance() != null) {
             throw new IllegalArgumentException("Codex provenance must come from the configured source");
         }
+        if (assessment.completion() != null && assessment.completion().reviewedBaseSha() != null) {
+            throw new IllegalArgumentException("Reviewed base SHA must come from an approved completion source");
+        }
     }
 
     private Runnable authorize(Run run) {

@@ -62,13 +62,14 @@ public class JdbcReviewOutcomeStore implements ReviewOutcomeStore {
             jdbc.update("""
                     INSERT INTO review_clean_evidence (installation_id, repository_id, pr_number, transition_id,
                         request_id, cycle_id, snapshot_id, head_sha, stage, provider, evidence_provider, review_source_id, reviewer,
-                        trigger_comment_id, provider_execution_id, provider_attempt_id, provider_terminal_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        trigger_comment_id, provider_execution_id, provider_attempt_id, provider_terminal_at, reviewed_base_sha)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """, run.pr().scope().installationId(), run.pr().scope().repositoryId(), run.pr().number(), commandId,
                     run.requestId(), run.cycleId(), assessment.snapshotId(), run.headSha(), run.stage().name(),
                     run.provider(), run.evidenceProvider(), assessment.completion().reviewId(), run.reviewer(),
                     proof == null ? null : proof.commentId(), proof == null ? null : proof.executionId(),
-                    proof == null ? null : proof.attemptId(), proof == null ? null : Timestamp.from(proof.terminalAt()));
+                    proof == null ? null : proof.attemptId(), proof == null ? null : Timestamp.from(proof.terminalAt()),
+                    assessment.completion().reviewedBaseSha());
             saveProgress(assessment, null, false);
             return state;
         });
@@ -95,6 +96,7 @@ public class JdbcReviewOutcomeStore implements ReviewOutcomeStore {
                 && Objects.equals(p.get("evidence_provider"), run.evidenceProvider()) && Objects.equals(p.get("reviewer"), run.reviewer())
                 && completion != null && run.equals(completion.run()) && completion.status() == Status.COMPLETED
                 && completion.conclusion() == Conclusion.NO_FINDINGS && Objects.equals(p.get("review_source_id"), completion.reviewId())
+                && Objects.equals(p.get("reviewed_base_sha"), completion.reviewedBaseSha())
                 && sameCodexAttempt(p, completion.codexProvenance());
         throw new ReviewConflict(exact ? DUPLICATE_TRANSITION : TRANSITION_ID_REUSED);
     }

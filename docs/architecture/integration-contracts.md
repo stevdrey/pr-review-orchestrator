@@ -38,7 +38,7 @@ The [author notification outbox and GitHub adapter](../development/author-notifi
 
 Record model, account/organization, usage and pricing effective date. Account-specific ChatGPT credits, model availability or billing should never be hardcoded. AI classification of comments is advisory; hard policy remains deterministic.
 
-Use the [internal metered dispatch service](../development/provider-usage-budget.md) for billable calls once the adapter can enforce a provider-specific bound and authenticate usage for each attempt. It shares PostgreSQL quotas across adapters and supports exact-attempt reconciliation after errors or deferred billing. No OpenAI, Anthropic or verified Codex billing adapter is registered by this service.
+Use the [internal metered dispatch service](../development/provider-usage-budget.md) for billable calls once the adapter can enforce a provider-specific bound and authenticate usage for each attempt. It shares PostgreSQL quotas across adapters and supports exact-attempt reconciliation after errors or deferred billing. The [OpenAI Responses deep-review adapter](../development/openai-deep-review.md) uses this boundary behind an opt-in approval integration. Anthropic and verified Codex billing adapters remain pending.
 
 ## Durable worker adapter contracts
 

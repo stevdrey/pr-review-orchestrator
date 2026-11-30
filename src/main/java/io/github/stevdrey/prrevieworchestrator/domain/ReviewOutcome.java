@@ -41,11 +41,18 @@ public final class ReviewOutcome {
 
     /** The provider's exact trigger, terminal attempt and result revision. */
     public record CodexProvenance(PullRequestId pr, long commentId, String reviewedSha, Stage stage,
-            String executionId, String attemptId, Instant terminalAt, String bodySha256, Instant sourceUpdatedAt) {
+            String executionId, String attemptId, Instant terminalAt, String bodySha256, Instant sourceUpdatedAt,
+            String reviewedBaseSha) {
+        public CodexProvenance(PullRequestId pr, long commentId, String reviewedSha, Stage stage,
+                String executionId, String attemptId, Instant terminalAt, String bodySha256, Instant sourceUpdatedAt) {
+            this(pr, commentId, reviewedSha, stage, executionId, attemptId, terminalAt, bodySha256, sourceUpdatedAt, null);
+        }
+
         public CodexProvenance {
             Objects.requireNonNull(pr);
             Objects.requireNonNull(stage);
             CommitSha.require(reviewedSha);
+            if (reviewedBaseSha != null) CommitSha.require(reviewedBaseSha);
             for (String id : new String[] {executionId, attemptId}) {
                 if (id == null || !id.matches("[A-Za-z0-9_:/.-]{1,255}")) {
                     throw new IllegalArgumentException("Invalid provider execution identity");
@@ -61,16 +68,26 @@ public final class ReviewOutcome {
 
     /**
      * Only an approved adapter with an independently verified completion contract may supply
-     * NO_FINDINGS. A comment receipt, approval state or textual LGTM is UNSTRUCTURED/UNKNOWN.
+     * NO_FINDINGS. The optional base SHA must come from the exact reviewed revision.
+     * A comment receipt, approval state or textual LGTM is UNSTRUCTURED/UNKNOWN.
      */
     public record Completion(Run run, String reviewId, Status status, Conclusion conclusion,
-            CodexProvenance codexProvenance) {
+            CodexProvenance codexProvenance, String reviewedBaseSha) {
         public Completion(Run run, String reviewId, Status status, Conclusion conclusion) {
             this(run, reviewId, status, conclusion, null);
         }
 
+        public Completion(Run run, String reviewId, Status status, Conclusion conclusion, CodexProvenance codexProvenance) {
+            this(run, reviewId, status, conclusion, codexProvenance,
+                    codexProvenance == null ? null : codexProvenance.reviewedBaseSha());
+        }
+
         public Completion {
             Objects.requireNonNull(run); Objects.requireNonNull(status); Objects.requireNonNull(conclusion);
+            if (reviewedBaseSha != null) CommitSha.require(reviewedBaseSha);
+            if (codexProvenance != null && !Objects.equals(reviewedBaseSha, codexProvenance.reviewedBaseSha())) {
+                throw new IllegalArgumentException("Inconsistent reviewed base SHA");
+            }
             if (reviewId != null && (reviewId.isBlank() || reviewId.length() > 1024)) {
                 throw new IllegalArgumentException("Invalid completion reference");
             }

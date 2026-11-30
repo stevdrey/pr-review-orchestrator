@@ -27,12 +27,18 @@ public final class MeteredProviderCalls {
      * failure carries the original observation for reconciliation through the budget port.
      */
     public Optional<Report> dispatch(Attempt attempt, Supplier<Report> call) {
+        return dispatchWithOutcome(attempt, call).report();
+    }
+
+    /** The report is empty on replay, but the exact attempt's settled outcome still applies. */
+    public record Dispatch(Outcome outcome, Optional<Report> report) {}
+
+    public Dispatch dispatchWithOutcome(Attempt attempt, Supplier<Report> call) {
         Objects.requireNonNull(call);
         if (!budget.reserveForDispatch(attempt)) {
-            if (budget.outcome(attempt).filter(Outcome::terminal).isEmpty()) {
-                throw new Failure(Failure.Code.OUTCOME_UNKNOWN);
-            }
-            return Optional.empty();
+            var outcome = budget.outcome(attempt).filter(Outcome::terminal)
+                    .orElseThrow(() -> new Failure(Failure.Code.OUTCOME_UNKNOWN));
+            return new Dispatch(outcome, Optional.empty());
         }
 
         Report report;
@@ -57,7 +63,7 @@ public final class MeteredProviderCalls {
         }
         if (fatal != null) throw fatal;
         if (report.outcome() == Outcome.UNKNOWN) throw new Failure(Failure.Code.OUTCOME_UNKNOWN);
-        return Optional.of(report);
+        return new Dispatch(report.outcome(), Optional.of(report));
     }
 
     private static Report unknown() {
