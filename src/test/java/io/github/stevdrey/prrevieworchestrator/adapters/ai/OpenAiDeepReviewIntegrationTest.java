@@ -87,6 +87,7 @@ class OpenAiDeepReviewIntegrationTest {
     private Duration delay;
     private String remoteHead;
     private String remoteBase;
+    private boolean revisionUnavailable;
     private Duration fencedApprovalDelay;
     private boolean approved;
     private boolean failReadAfterSend;
@@ -115,6 +116,7 @@ class OpenAiDeepReviewIntegrationTest {
         lifecycle = new ReviewLifecycle(states, authorization);
         remoteHead = HEAD;
         remoteBase = BASE;
+        revisionUnavailable = false;
         fencedApprovalDelay = Duration.ZERO;
         approved = true;
         statusCode = 200;
@@ -233,6 +235,28 @@ class OpenAiDeepReviewIntegrationTest {
         assertEquals(0, posts.get());
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"base", "head", "unavailable"})
+    void remoteRevisionMustBeCurrentBeforeIterationLimitCanPauseThePr(String scenario) {
+        var current = approveBaseline();
+        jdbc.update("UPDATE review_requests SET iteration = 6 WHERE stage = 'BASELINE'");
+        switch (scenario) {
+            case "base" -> remoteBase = "c".repeat(40);
+            case "head" -> remoteHead = "c".repeat(40);
+            case "unavailable" -> revisionUnavailable = true;
+            default -> fail("Unknown fixture scenario " + scenario);
+        }
+        var provider = provider(Duration.ofSeconds(3), () -> {});
+
+        var denied = assertThrows(ReviewRequestFailure.class, () -> provider.review(input(current)));
+        assertEquals(revisionUnavailable ? ReviewRequestFailure.Code.REMOTE_UNAVAILABLE
+                : ReviewRequestFailure.Code.STALE_HEAD, denied.code());
+        assertEquals(current, lifecycle.find(PR).orElseThrow());
+        assertEquals(0, jdbc.queryForObject("SELECT count(*) FROM review_requests WHERE stage = 'DEEP'", Integer.class));
+        assertEquals(0, jdbc.queryForObject("SELECT count(*) FROM provider_usage_attempts", Integer.class));
+        assertEquals(0, posts.get());
+    }
+
     @Test
     void refusesUnapprovedInputAndExhaustedBudgetBeforeAnyProviderCall() {
         var input = input(approveBaseline());
@@ -303,6 +327,30 @@ class OpenAiDeepReviewIntegrationTest {
         remoteHead = BASE;
         assertEquals(STALE, provider(Duration.ofSeconds(3), () -> {}).review(input).status());
         assertEquals("NOT_SENT", ledger("outcome", String.class));
+        assertEquals(0, posts.get());
+    }
+
+    @Test
+    void settledNotSentReplayUsesLedgerEvenWhenTheRequestStateUpdateFailed() {
+        var input = input(approveBaseline());
+        var provider = provider(Duration.ofSeconds(3), () -> {});
+        remoteHead = BASE;
+        jdbc.execute("""
+                ALTER TABLE review_requests ADD CONSTRAINT fixture_block_openai_not_sent
+                CHECK (provider <> 'openai' OR state <> 'NOT_SENT')
+                """);
+        try {
+            assertEquals(STALE, provider.review(input).status());
+            assertEquals("ATTEMPTED", deepRequestState());
+            assertEquals("NOT_SENT", ledger("outcome", String.class));
+            assertEquals(0L, ledger("charged_usd_micros", Long.class));
+        } finally {
+            jdbc.execute("ALTER TABLE review_requests DROP CONSTRAINT fixture_block_openai_not_sent");
+        }
+        remoteHead = HEAD;
+        assertEquals(GUARD_DENIED, provider.review(input).status());
+        assertEquals("ATTEMPTED", deepRequestState());
+        assertEquals(0L, ledger("charged_usd_micros", Long.class));
         assertEquals(0, posts.get());
     }
 
@@ -591,7 +639,7 @@ class OpenAiDeepReviewIntegrationTest {
             }
             @Override public Revision current(PullRequestId pr, Duration timeout) {
                 int reads = checks.incrementAndGet();
-                if (failReadAfterSend && reads == 2) {
+                if (revisionUnavailable || failReadAfterSend && reads == 2) {
                     throw new ReviewRequestFailure(ReviewRequestFailure.Code.REMOTE_UNAVAILABLE);
                 }
                 return new Revision(pr, remoteBase, moveAfterSend && reads == 2 ? BASE : remoteHead, true, false);

@@ -6,14 +6,12 @@ import java.util.UUID;
 import java.util.function.Consumer;
 
 public interface DeepReviewRequests {
-    UUID reserveDeepReview(DeepReview.Input input, Runnable authorize);
+    /** Verify the authoritative revision under the PR lock before committing an iteration-limit pause. */
+    UUID reserveDeepReview(DeepReview.Input input, Runnable authorize, Runnable requireCurrentBeforePause);
 
     /**
      * Run after the metering permit has committed. Invoke the supplied guard immediately before
      * the POST. The effect window includes the bounded POST and any subsequent remote reads.
      */
     void sendDeepReview(DeepReview.Input input, UUID id, Runnable authorize, Duration effectWindow, Consumer<Runnable> effect);
-
-    /** False only when the request provably never reached the provider. */
-    boolean attempted(DeepReview.Input input, UUID id);
 }

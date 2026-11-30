@@ -68,11 +68,11 @@ public final class JdbcReviewRequestStore implements ReviewRequestStore, DeepRev
         if (request.trigger() == ReviewRequest.Trigger.APPROVED_DEEP_REVIEW) {
             throw new ReviewRequestFailure(UNSUPPORTED_TRIGGER);
         }
-        return reserveRequest(request, actorId, limit, authorize, ignored -> {}, approve);
+        return reserveRequest(request, actorId, limit, authorize, ignored -> {}, () -> {}, approve);
     }
 
     private Reservation reserveRequest(ReviewRequest request, long actorId, int limit, Runnable authorize,
-            Consumer<PullRequestReview> validateCurrent, Runnable approve) {
+            Consumer<PullRequestReview> validateCurrent, Runnable requireCurrentBeforePause, Runnable approve) {
         requireIndependentDispatch();
         if (actorId <= 0 || limit < 1 || limit > 6) throw new IllegalArgumentException("Invalid review policy");
         var reservation = transaction(() -> {
@@ -135,6 +135,7 @@ public final class JdbcReviewRequestStore implements ReviewRequestStore, DeepRev
                 if (current == null) throw new ReviewRequestFailure(LIMIT_REACHED);
                 // Only consumed deployment slots stop the PR; tentative outbox slots or a lowered policy cap just deny.
                 if (used < limit) throw new ReviewRequestFailure(LIMIT_REACHED);
+                requireCurrentBeforePause.run();
                 states.stopLocked(current, Intervention.ITERATION_LIMIT);
                 return null; // Commit the pause before exposing the denial.
             }
@@ -255,10 +256,10 @@ public final class JdbcReviewRequestStore implements ReviewRequestStore, DeepRev
     }
 
     @Override
-    public UUID reserveDeepReview(DeepReview.Input input, Runnable authorize) {
+    public UUID reserveDeepReview(DeepReview.Input input, Runnable authorize, Runnable requireCurrentBeforePause) {
         var request = deepRequest(input);
         return reserveRequest(request, input.actorId(), RepositoryReviewPolicy.MAX_ITERATIONS, authorize,
-                current -> requireDeepBaseline(input, current), () -> {}).id();
+                current -> requireDeepBaseline(input, current), requireCurrentBeforePause, () -> {}).id();
     }
 
     /**
@@ -322,17 +323,6 @@ public final class JdbcReviewRequestStore implements ReviewRequestStore, DeepRev
             }
             throw sanitized;
         }
-    }
-
-    @Override
-    public boolean attempted(DeepReview.Input input, UUID id) {
-        var request = deepRequest(input);
-        var found = transaction(() -> jdbc.query("""
-                SELECT state FROM review_requests
-                WHERE id = ? AND request_key = ? AND request_trigger = 'APPROVED_DEEP_REVIEW'
-                """, (rs, row) -> State.valueOf(rs.getString(1)), id, request.key()));
-        // RESERVED and NOT_SENT rows provably made no POST; anything else may have.
-        return found.size() != 1 || found.getFirst() != State.RESERVED && found.getFirst() != State.NOT_SENT;
     }
 
     /** Best effort: if this fails the row keeps its conservative ATTEMPTED state. */
