@@ -43,6 +43,8 @@ Use outbox patterns for external side effects, at-least-once retries, dedupe at 
 
 The [repository review policy](../development/repository-review-policy.md) scopes immutable versions to an installation and repository. Review commands and reservations pin the version that admitted them. The active version can stop pending effects, and a local operator changes policy through a version-checked, audited command.
 
+The [managed review branch pilot](../development/managed-review-branch.md) coordinates native review publication and fast-forward updates to one protected same-repository source ref. Both actions acquire the same durable ref permit. The GitHub ruleset limits direct writes to the dedicated App, and an ambiguous outcome retains the permit for reconciliation.
+
 ## Isolation
 
 Installation/repository boundaries are explicit. Scope tokens by action; never store personal access tokens as plaintext or expose them to AI workers. Any future multi-tenant SaaS model must specify isolation in a new ADR before implementation.

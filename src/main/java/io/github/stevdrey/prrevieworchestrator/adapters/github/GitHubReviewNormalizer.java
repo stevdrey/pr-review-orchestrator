@@ -15,11 +15,11 @@ public final class GitHubReviewNormalizer {
     private static final JsonMapper JSON = JsonMapper.builder()
             .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
             .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS).build();
-    private final String notificationBotLogin;
+    private final String appBotLogin;
 
-    /** Pass the App's bot login, or "" only where the App never posts author notices. */
-    public GitHubReviewNormalizer(String notificationBotLogin) {
-        this.notificationBotLogin = Objects.requireNonNull(notificationBotLogin);
+    /** Pass the App's bot login when it posts author notices or finding reviews. */
+    public GitHubReviewNormalizer(String appBotLogin) {
+        this.appBotLogin = Objects.requireNonNull(appBotLogin);
     }
 
     public Snapshot normalize(UUID observationId, UUID cycleId, PullRequestId pr, String expectedHead,
@@ -59,10 +59,15 @@ public final class GitHubReviewNormalizer {
             var sources = new ArrayList<Source>();
             for (JsonNode review : nodes(pull.path("reviews"))) {
                 String id = string(review, "id");
+                String sha = optionalString(review.path("commit"), "oid");
+                String state = string(review, "state");
+                boolean inlineOnly = sha != null && "COMMENTED".equals(state)
+                        && GitHubFindingReviews.isInlineOnlyHeader(sha, body(review).strip())
+                        && ownAppActor(review);
                 sources.add(new Source(id, Kind.REVIEW, id, null, null, author(review),
-                        optionalString(review.path("commit"), "oid"), null, hash(body(review)),
-                        Instant.parse(string(review, "updatedAt")), string(review, "state"),
-                        null, null, null, null, null, Severity.UNKNOWN, feedback(review, actionableIds)));
+                        sha, null, hash(body(review)), Instant.parse(string(review, "updatedAt")), state,
+                        null, null, null, null, null, Severity.UNKNOWN,
+                        inlineOnly ? Feedback.NONE : feedback(review, actionableIds)));
             }
             for (JsonNode comment : nodes(pull.path("comments"))) {
                 String id = string(comment, "id");
@@ -104,15 +109,19 @@ public final class GitHubReviewNormalizer {
 
     private boolean ownNotification(JsonNode comment) {
         JsonNode actor = comment.path("author");
-        if (notificationBotLogin.isEmpty()) return false;
-        // Without the actor type a marked notice cannot be told apart from a user copy; fail closed.
+        if (appBotLogin.isEmpty()) return false;
+        // Keep requiring the actor type for conversation comments when an App identity is configured.
         require(actor.isNull() || actor.path("__typename").isString());
+        return ownAppActor(comment) && body(comment).startsWith(GitHubAuthorNotices.MARKER);
+    }
+
+    private boolean ownAppActor(JsonNode source) {
+        JsonNode actor = source.path("author");
+        if (appBotLogin.isEmpty()) return false;
         if (!"Bot".equals(actor.path("__typename").asString())) return false;
         String login = actor.path("login").asString();
         // GraphQL Bot logins can omit the REST [bot] suffix.
-        boolean sameApp = notificationBotLogin.equalsIgnoreCase(login)
-                || notificationBotLogin.equalsIgnoreCase(login + "[bot]");
-        return sameApp && body(comment).startsWith(GitHubAuthorNotices.MARKER);
+        return appBotLogin.equalsIgnoreCase(login) || appBotLogin.equalsIgnoreCase(login + "[bot]");
     }
 
     private Iterable<JsonNode> nodes(JsonNode connection) {

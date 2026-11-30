@@ -40,6 +40,8 @@ Issue #31 adds an opt-in [OpenAI Responses adapter](development/openai-deep-revi
 
 Issue #32 evaluates [Claude Code as an independent review provider](spikes/issue-32-claude-code-review.md). Offline replay validates inline and general finding evidence. Production integration is deferred pending verified isolation, live evidence quality and bounded usage.
 
+Issue #33 adds [opt-in GitHub finding publication](development/finding-publication.md), with changed-line verification, general feedback and replay protection. The [managed source-branch pilot](development/managed-review-branch.md) coordinates head updates with native review submission. The isolated GitHub pilot verified the exclusive writer, native review and duplicate suppression.
+
 | Phase | Priority | Outcome | Exit condition |
 | --- | --- | --- | --- |
 | [EPIC 1](https://github.com/stevdrey/pr-review-orchestrator/issues/1) — Foundations & GitHub App | P0 | Java 27 / Spring Boot skeleton, Postgres/Flyway, verified GitHub webhooks, durable event inbox | Replay and unauthorized events do not cause duplicate/unauthorized actions |

@@ -336,6 +336,26 @@ public final class JdbcReviewRequestStore implements ReviewRequestStore, DeepRev
         }
     }
 
+    /** Reuse the same baseline, provenance and policy fence for publication of a completed result. */
+    Runnable publicationGuard(DeepReview.Input input, DeepReview.Result result) {
+        var request = deepRequest(input);
+        if (!request.provider().equals(result.provider())) throw new ReviewRequestFailure(POLICY_DENIED);
+        requireDeepBaseline(input, requireCurrentVisit(request));
+        boolean completed = Boolean.TRUE.equals(jdbc.queryForObject("""
+                SELECT EXISTS (
+                    SELECT 1 FROM review_requests r
+                    JOIN provider_usage_attempts u ON u.invocation_id = r.id AND u.ordinal = 1
+                    WHERE r.id = ? AND r.request_key = ? AND r.actor_id = ?
+                      AND r.request_trigger = 'APPROVED_DEEP_REVIEW' AND r.state = 'ATTEMPTED'
+                      AND (u.installation_id, u.repository_id, u.pr_number, u.head_sha, u.provider)
+                          = (r.installation_id, r.repository_id, r.pr_number, r.head_sha, r.provider)
+                      AND u.model = ? AND u.outcome = 'SUCCEEDED'
+                )
+                """, Boolean.class, result.requestId(), request.key(), input.actorId(), result.model()));
+        if (!completed) throw new ReviewRequestFailure(POLICY_DENIED);
+        return sendPolicyCheck(request, result.requestId());
+    }
+
     /** Best effort: if this fails the row keeps its conservative ATTEMPTED state. */
     private void markDeepNotSent(ReviewRequest request, UUID id) {
         try {

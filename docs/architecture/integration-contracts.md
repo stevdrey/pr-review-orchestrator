@@ -26,6 +26,8 @@ Other proposed operations: `requestReview(ReviewRequest)`, `getReviewOutcome(Pro
 
 Issue #19 supplies the [internal outcome classifier and clean-recording boundary](../development/review-outcomes.md). PostgreSQL validates request/cycle/provider/stage/SHA correlation and retained findings against persisted evidence, with atomic clean provenance. An approved caller must establish authenticated completion/reviewer identity and ingest complete current remote evidence. Structured completion is distinct from a comment receipt or GitHub approval; unsupported/unstructured results cannot advance. Live Codex completion retrieval and remote input gathering are not supplied.
 
+Issue #33 adds [opt-in GitHub finding publication](../development/finding-publication.md) for an explicitly approved structured deep-review result. One durable send permit fences the GitHub `COMMENT` review, and unverified line anchors fall back to actionable general feedback.
+
 ## AgentEventPublisher / MCP
 
 Issue #25 supplies the [PR domain event outbox and publisher port](../development/domain-events.md). Each committed journal transition produces a typed, metadata-only event. The opt-in HTTPS adapter signs deliveries for operator-registered subscriptions and deduplicates queue entries by subscription and event UUID. The application remains event-driven independently of the optional Work and Dot bridge and MCP tools.

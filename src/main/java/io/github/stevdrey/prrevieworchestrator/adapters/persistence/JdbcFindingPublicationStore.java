@@ -1,0 +1,116 @@
+package io.github.stevdrey.prrevieworchestrator.adapters.persistence;
+
+import io.github.stevdrey.prrevieworchestrator.domain.DeepReview;
+import io.github.stevdrey.prrevieworchestrator.domain.FindingPublication.Receipt;
+import io.github.stevdrey.prrevieworchestrator.domain.FindingPublication.Status;
+import io.github.stevdrey.prrevieworchestrator.domain.ReviewRequestFailure;
+import io.github.stevdrey.prrevieworchestrator.ports.FindingPublicationStore;
+import java.time.Duration;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Function;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionTemplate;
+
+import static io.github.stevdrey.prrevieworchestrator.domain.ReviewRequestFailure.Code.*;
+
+public final class JdbcFindingPublicationStore implements FindingPublicationStore {
+    private static final Duration CLAIM_TIMEOUT = Duration.ofSeconds(8);
+    private static final Duration SEND_TIMEOUT = Duration.ofSeconds(45);
+    // Managed-branch permit commit, POST, final head read, token revocation and local commit margin.
+    private static final Duration EFFECT_WINDOW = Duration.ofSeconds(25);
+    private final JdbcTemplate jdbc;
+    private final TransactionTemplate transactions;
+    private final JdbcReviewRequestStore requests;
+
+    public JdbcFindingPublicationStore(JdbcTemplate jdbc, PlatformTransactionManager manager,
+            JdbcReviewStateStore states) {
+        this.jdbc = jdbc;
+        transactions = new TransactionTemplate(manager);
+        requests = new JdbcReviewRequestStore(jdbc, manager, states);
+    }
+
+    @Override
+    public Receipt publish(DeepReview.Input input, DeepReview.Result result, Runnable authorize,
+            Function<Runnable, Receipt> effect) {
+        if (TransactionSynchronizationManager.isActualTransactionActive()) throw new ReviewRequestFailure(POLICY_DENIED);
+        var scope = input.pr().scope();
+        try {
+            Receipt previous = transactions.execute(status -> {
+                PostgresDeadlines.apply(jdbc, CLAIM_TIMEOUT);
+                authorize.run();
+                PostgresLocks.lockPr(jdbc, input.pr());
+                var rows = jdbc.query("""
+                        SELECT status, review_id FROM finding_publications
+                        WHERE (installation_id, repository_id, pr_number, base_sha, head_sha, provider)
+                            = (?, ?, ?, ?, ?, ?)
+                        """, (rs, row) -> {
+                            return switch (rs.getString("status")) {
+                                case "PUBLISHED" -> new Receipt(Status.DUPLICATE, rs.getLong("review_id"));
+                                case "HEAD_UNCONFIRMED" -> new Receipt(Status.HEAD_UNCONFIRMED, rs.getLong("review_id"));
+                                default -> throw new ReviewRequestFailure(OUTCOME_UNKNOWN);
+                            };
+                        }, scope.installationId(), scope.repositoryId(), input.pr().number(),
+                        input.baseSha(), input.headSha(), result.provider());
+                if (!rows.isEmpty()) return rows.getFirst();
+                requests.publicationGuard(input, result).run();
+                jdbc.update("""
+                        INSERT INTO finding_publications (request_id, installation_id, repository_id, pr_number,
+                            base_sha, head_sha, provider) VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """, result.requestId(), scope.installationId(), scope.repositoryId(), input.pr().number(),
+                        input.baseSha(), input.headSha(), result.provider());
+                return null;
+            });
+            if (previous != null) return previous;
+            return send(input, result, authorize, effect);
+        } catch (RuntimeException failure) {
+            throw ReviewRequestFailure.sanitized(failure);
+        }
+    }
+
+    private Receipt send(DeepReview.Input input, DeepReview.Result result, Runnable authorize,
+            Function<Runnable, Receipt> effect) {
+        long deadline = System.nanoTime() + SEND_TIMEOUT.toNanos();
+        var permitted = new AtomicBoolean();
+        try {
+            return transactions.execute(status -> {
+                jdbc.execute("SET LOCAL idle_in_transaction_session_timeout = 0");
+                PostgresDeadlines.apply(jdbc, SEND_TIMEOUT);
+                authorize.run();
+                PostgresLocks.lockPr(jdbc, input.pr());
+                var policy = requests.publicationGuard(input, result);
+                policy.run();
+                var receipt = effect.apply(() -> {
+                    policy.run();
+                    if (deadline - System.nanoTime() < EFFECT_WINDOW.toNanos()) {
+                        throw new ReviewRequestFailure(REMOTE_UNAVAILABLE);
+                    }
+                    if (!permitted.compareAndSet(false, true)) throw new ReviewRequestFailure(OUTCOME_UNKNOWN);
+                });
+                if (!permitted.get() || receipt.reviewId() == null || receipt.reviewId() <= 0
+                        || receipt.status() != Status.PUBLISHED && receipt.status() != Status.HEAD_UNCONFIRMED
+                        || jdbc.update("""
+                        UPDATE finding_publications SET status = ?, review_id = ?
+                        WHERE request_id = ? AND status = 'ATTEMPTED'
+                        """, receipt.status().name(), receipt.reviewId(), result.requestId()) != 1) {
+                    throw new ReviewRequestFailure(OUTCOME_UNKNOWN);
+                }
+                return receipt;
+            });
+        } catch (RuntimeException failure) {
+            if (permitted.get()) throw new ReviewRequestFailure(OUTCOME_UNKNOWN);
+            // Only this invocation owns the permit. It can release it after a proven pre-send failure.
+            try {
+                transactions.executeWithoutResult(status -> {
+                    PostgresDeadlines.apply(jdbc, CLAIM_TIMEOUT);
+                    jdbc.update("DELETE FROM finding_publications WHERE request_id = ? AND status = 'ATTEMPTED'",
+                            result.requestId());
+                });
+            } catch (RuntimeException ignored) {
+                // Keep the tombstone when cleanup cannot be confirmed.
+            }
+            throw failure;
+        }
+    }
+}

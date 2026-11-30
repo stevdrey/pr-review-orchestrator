@@ -13,6 +13,7 @@ import io.github.stevdrey.prrevieworchestrator.domain.ReviewEvidence.*;
 import io.github.stevdrey.prrevieworchestrator.ports.CodexCompletionSource;
 import io.github.stevdrey.prrevieworchestrator.ports.DeepReviewAuthority;
 import io.github.stevdrey.prrevieworchestrator.ports.DeepReviewProvider;
+import io.github.stevdrey.prrevieworchestrator.ports.ManagedBranchAuthority;
 import io.github.stevdrey.prrevieworchestrator.ports.ProviderBudget;
 import io.github.stevdrey.prrevieworchestrator.ports.ReviewRequestStore.Receipt;
 import java.math.BigDecimal;
@@ -35,6 +36,7 @@ import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.flywaydb.core.Flyway;
@@ -44,6 +46,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.dao.DataAccessException;
@@ -109,6 +112,7 @@ class OpenAiDeepReviewIntegrationTest {
         jdbc = new JdbcTemplate(source);
         manager = new DataSourceTransactionManager(source);
         jdbc.execute("TRUNCATE installations CASCADE");
+        jdbc.execute("TRUNCATE managed_review_branch_operations");
         jdbc.update("INSERT INTO installations (installation_id, account_id) VALUES (101, 1)");
         jdbc.update("INSERT INTO installation_repositories (installation_id, repository_id, enabled) VALUES (101, 1001, true)");
         RepositoryPolicyFixtures.allowReviews(jdbc, "codex", "openai");
@@ -178,6 +182,129 @@ class OpenAiDeepReviewIntegrationTest {
         enabled.run(running -> assertNotNull(running.getStartupFailure()));
         enabled.withBean(DeepReviewAuthority.class, () -> fixtureAuthority(false))
                 .run(running -> assertInstanceOf(OpenAiDeepReview.class, running.getBean(DeepReviewProvider.class)));
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = FindingPublication.Status.class, names = {"PUBLISHED", "HEAD_UNCONFIRMED"})
+    void publicationReceiptsSurviveStoreRecreationAndConcurrentReplay(FindingPublication.Status status) throws Exception {
+        var input = input(approveBaseline());
+        var result = provider(Duration.ofSeconds(3), () -> {}).review(input);
+        var count = new AtomicInteger();
+        var sending = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var publisher = new PublishReviewFindings(authorization, (bundle, review) -> {},
+                new JdbcFindingPublicationStore(jdbc, manager, states), (request, bundle, findings, guard) -> {
+                    guard.run();
+                    count.incrementAndGet();
+                    sending.countDown();
+                    try {
+                        assertTrue(release.await(5, TimeUnit.SECONDS));
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                        throw new IllegalStateException(interrupted);
+                    }
+                    return new FindingPublication.Receipt(status, 85L);
+                });
+        var restarted = new PublishReviewFindings(authorization, (bundle, review) -> {},
+                new JdbcFindingPublicationStore(jdbc, manager, states), (request, bundle, findings, guard) -> {
+                    count.incrementAndGet();
+                    throw new AssertionError("replay dispatched");
+                });
+        try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
+            var first = workers.submit(() -> publisher.publish(input, result));
+            assertTrue(sending.await(5, TimeUnit.SECONDS));
+            var replay = workers.submit(() -> restarted.publish(input, result));
+            release.countDown();
+            assertEquals(new FindingPublication.Receipt(status, 85L), first.get(5, TimeUnit.SECONDS));
+            var replayStatus = status == FindingPublication.Status.PUBLISHED
+                    ? FindingPublication.Status.DUPLICATE : FindingPublication.Status.HEAD_UNCONFIRMED;
+            assertEquals(new FindingPublication.Receipt(replayStatus, 85L),
+                    replay.get(5, TimeUnit.SECONDS));
+        }
+        assertEquals(1, count.get());
+        assertEquals(status.name(), jdbc.queryForObject("SELECT status FROM finding_publications", String.class));
+    }
+
+    @Test
+    void publicationCommitsManagedPermitBeforeEffectAndRetainsItAfterReceiptLoss() {
+        var input = input(approveBaseline());
+        var result = provider(Duration.ofSeconds(3), () -> {}).review(input);
+        var branch = new ManagedReviewBranch(PR.scope().repositoryId(), "review/fixture");
+        var gate = new JdbcManagedBranchGate(jdbc, manager);
+        var protectedBranch = new ManagedBranchAuthority() {
+            @Override public void requireExclusiveWriter(ManagedReviewBranch observed, long writerAppId) {
+                assertEquals(branch, observed);
+                assertEquals(42L, writerAppId);
+            }
+            @Override public void requireAdvanceApproved(ManagedReviewBranch observed, ManagedReviewBranch.Advance command) {
+                throw new AssertionError("unexpected branch advance");
+            }
+        };
+        var store = new ManagedFindingPublication(PR.scope(), branch, 42, protectedBranch, gate,
+                new JdbcFindingPublicationStore(jdbc, manager, states));
+        var sends = new AtomicInteger();
+        var publisher = new PublishReviewFindings(authorization, (bundle, review) -> {}, store,
+                (request, bundle, findings, guard) -> {
+                    guard.run();
+                    // A connection outside the publication transaction must already see the permit.
+                    try (var connection = source.getConnection();
+                         var query = connection.prepareStatement("SELECT state FROM managed_review_branch_operations");
+                         var rs = query.executeQuery()) {
+                        assertTrue(rs.next());
+                        assertEquals("IN_FLIGHT", rs.getString(1));
+                    } catch (SQLException failure) {
+                        throw new IllegalStateException(failure);
+                    }
+                    sends.incrementAndGet();
+                    throw new ReviewRequestFailure(ReviewRequestFailure.Code.OUTCOME_UNKNOWN);
+                });
+        for (int i = 0; i < 2; i++) {
+            assertEquals(ReviewRequestFailure.Code.OUTCOME_UNKNOWN,
+                    assertThrows(ReviewRequestFailure.class, () -> publisher.publish(input, result)).code());
+        }
+        assertEquals(1, sends.get());
+        assertEquals("ATTEMPTED", jdbc.queryForObject("SELECT status FROM finding_publications", String.class));
+        assertEquals("IN_FLIGHT", jdbc.queryForObject("SELECT state FROM managed_review_branch_operations", String.class));
+    }
+
+    @Test
+    void publicationNeverReusesAnUnknownPermitAndCanRetryAProvenPreflightFailure() {
+        var input = input(approveBaseline());
+        var result = provider(Duration.ofSeconds(3), () -> {}).review(input);
+        var count = new AtomicInteger();
+        var publisher = new PublishReviewFindings(authorization, (bundle, review) -> {},
+                new JdbcFindingPublicationStore(jdbc, manager, states), (request, bundle, findings, guard) -> {
+                    if (count.getAndIncrement() == 0) throw new ReviewRequestFailure(ReviewRequestFailure.Code.STALE_HEAD);
+                    guard.run();
+                    throw new RuntimeException("untrusted remote diagnostic");
+                });
+        assertEquals(ReviewRequestFailure.Code.STALE_HEAD,
+                assertThrows(ReviewRequestFailure.class, () -> publisher.publish(input, result)).code());
+        for (int i = 0; i < 2; i++) {
+            var failure = assertThrows(ReviewRequestFailure.class, () -> publisher.publish(input, result));
+            assertEquals(ReviewRequestFailure.Code.OUTCOME_UNKNOWN, failure.code());
+            assertNull(failure.getCause());
+        }
+        assertEquals(2, count.get());
+        assertEquals("ATTEMPTED", jdbc.queryForObject("SELECT status FROM finding_publications", String.class));
+    }
+
+    @Test
+    void publicationRequiresExactApprovalAndTheCurrentReviewVisit() {
+        var current = approveBaseline();
+        var input = input(current);
+        var result = provider(Duration.ofSeconds(3), () -> {}).review(input);
+        var store = new JdbcFindingPublicationStore(jdbc, manager, states);
+        var allowed = new AtomicBoolean(false);
+        var publisher = new PublishReviewFindings(authorization, (bundle, review) -> {
+            if (!allowed.get()) throw new AuthorizationDenied();
+        }, store, (request, bundle, findings, guard) -> { throw new AssertionError("unauthorized send"); });
+        assertThrows(AuthorizationDenied.class, () -> publisher.publish(input, result));
+        allowed.set(true);
+        jdbc.update("UPDATE pr_review_states SET version = version + 1");
+        assertEquals(ReviewRequestFailure.Code.POLICY_DENIED,
+                assertThrows(ReviewRequestFailure.class, () -> publisher.publish(input, result)).code());
+        assertEquals(0, jdbc.queryForObject("SELECT count(*) FROM finding_publications", Integer.class));
     }
 
     @Test
