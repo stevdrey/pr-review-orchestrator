@@ -8,11 +8,22 @@ import io.github.stevdrey.prrevieworchestrator.domain.PullRequestId;
 import io.github.stevdrey.prrevieworchestrator.domain.RepositoryScope;
 import io.github.stevdrey.prrevieworchestrator.domain.ReviewEvidence.Severity;
 import java.util.List;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.JsonNode;
 
-/** Replays hand-authored CLI response shapes. Never starts Claude or contacts a provider. */
+/**
+ * Replays hand-authored CLI response shapes. Never starts Claude or contacts a provider.
+ *
+ * <p>Evidence checks run through the production {@link OpenAiReviewOutput#parse} validator. The envelope,
+ * exit-code and prose checks exercise only the test-local {@link #replay} gate, which stands in for a proposed
+ * adapter contract; no production Claude Code adapter enforces it yet.
+ */
 class ClaudeCodeReviewSpikeTest {
     private static final String BASE = "a".repeat(40);
     private static final String HEAD = "b".repeat(40);
@@ -22,7 +33,9 @@ class ClaudeCodeReviewSpikeTest {
     private static final DeepReview.Input INPUT = new DeepReview.Input(new PullRequestId(new RepositoryScope(1, 2), 3),
             BASE, HEAD, 4, 0, 5, List.of(
                     new DeepReview.DiffLine(LEFT, DeepReview.Change.REMOVED, "return items * unitPrice;"),
-                    new DeepReview.DiffLine(RIGHT, DeepReview.Change.ADDED, "return unitPrice;")), "");
+                    new DeepReview.DiffLine(RIGHT, DeepReview.Change.ADDED, "return unitPrice;"),
+                    new DeepReview.DiffLine(new DeepReview.Location(PATH, DeepReview.Side.RIGHT, 13),
+                            DeepReview.Change.ADDED, "return total;")), "");
 
     @Test
     void normalizesBothDiffSidesAndKeepsGeneralFindingUnlocated() {
@@ -55,15 +68,21 @@ class ClaudeCodeReviewSpikeTest {
         assertThrows(IllegalArgumentException.class, () -> replay(0, completed(emptyFindings(BASE))));
     }
 
+    /** Each excerpt exists elsewhere in the diff, so a downgrade to general or a side-blind lookup would pass. */
     @ParameterizedTest
-    @ValueSource(strings = {
-            "{\"path\":\"src/Other.java\",\"side\":\"RIGHT\",\"line\":12}",
-            "{\"path\":\"src/Invoice.java\",\"side\":\"LEFT\",\"line\":12}",
-            "{\"path\":\"src/Invoice.java\",\"side\":\"RIGHT\",\"line\":13}"
+    @CsvSource(delimiter = '|', value = {
+            "{\"path\":\"src/Other.java\",\"side\":\"RIGHT\",\"line\":12}|return unitPrice;",
+            "{\"path\":\"src/Invoice.java\",\"side\":\"LEFT\",\"line\":13}|return total;",
+            "{\"path\":\"src/Invoice.java\",\"side\":\"RIGHT\",\"line\":14}|return unitPrice;"
     })
-    void rejectsInvalidInlineEvidenceWithoutDowngradingToGeneral(String location) {
-        assertThrows(IllegalArgumentException.class,
-                () -> replay(0, completed(finding(location, "return unitPrice;"))));
+    void rejectsInvalidInlineCoordinatesWithoutDowngradingToGeneral(String location, String evidence) {
+        assertThrows(IllegalArgumentException.class, () -> replay(0, completed(finding(location, evidence))));
+    }
+
+    @Test
+    void rejectsInlineFindingWhoseExcerptIsNotOnThatLine() {
+        assertThrows(IllegalArgumentException.class, () -> replay(0, completed(
+                finding("{\"path\":\"src/Invoice.java\",\"side\":\"LEFT\",\"line\":12}", "return unitPrice;"))));
     }
 
     @Test
@@ -73,7 +92,23 @@ class ClaudeCodeReviewSpikeTest {
     }
 
     @ParameterizedTest
+    @MethodSource("blankOrMissingEvidence")
+    void rejectsBlankOrMissingEvidence(String payload) {
+        assertThrows(IllegalArgumentException.class, () -> replay(0, completed(payload)));
+    }
+
+    static Stream<String> blankOrMissingEvidence() {
+        return Stream.of(finding("null", ""), finding("null", "   "), """
+                {"head_sha":"%s","findings":[{"severity":"HIGH","location":null,"summary":"Check invoice total"}]}
+                """.formatted(HEAD));
+    }
+
+    @ParameterizedTest
     @ValueSource(strings = {
+            "LGTM",
+            "{\"type\":\"result\"",
+            "{\"subtype\":\"success\",\"is_error\":false,\"structured_output\":{}}",
+            "{\"type\":{},\"subtype\":\"success\",\"is_error\":false,\"structured_output\":{}}",
             "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"LGTM\"}",
             "{\"type\":\"assistant\",\"subtype\":\"success\",\"is_error\":false,\"structured_output\":{}}",
             "{\"type\":\"result\",\"subtype\":\"error_max_turns\",\"is_error\":true,\"structured_output\":{}}",
@@ -89,16 +124,26 @@ class ClaudeCodeReviewSpikeTest {
         assertThrows(IllegalStateException.class, () -> replay(1, completed(emptyFindings(HEAD))));
     }
 
+    /** Test-local envelope gate for a proposed adapter contract; every malformed stdout is IllegalStateException. */
     private static List<DeepReview.Finding> replay(int exitCode, String stdout) {
-        var envelope = JSON.readTree(stdout);
+        JsonNode envelope;
+        try {
+            envelope = JSON.readTree(stdout);
+        } catch (JacksonException e) {
+            throw new IllegalStateException("Claude Code stdout is not a JSON envelope", e);
+        }
         var output = envelope.path("structured_output");
-        if (exitCode != 0 || !"result".equals(envelope.path("type").asString())
-                || !"success".equals(envelope.path("subtype").asString())
+        if (exitCode != 0 || !envelope.isObject() || !"result".equals(text(envelope.path("type")))
+                || !"success".equals(text(envelope.path("subtype")))
                 || !envelope.path("is_error").isBoolean() || envelope.path("is_error").asBoolean()
                 || !output.isObject()) {
             throw new IllegalStateException("No completed structured Claude Code result");
         }
         return OpenAiReviewOutput.parse(output.toString(), INPUT);
+    }
+
+    private static String text(JsonNode node) {
+        return node.isString() ? node.asString() : null;
     }
 
     private static String completed(String payload) {

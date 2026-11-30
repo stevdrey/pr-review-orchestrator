@@ -26,7 +26,7 @@ The [Claude Code distribution license](https://github.com/anthropics/claude-code
 
 - **Inline.** Require an exact path, side and line in the authoritative diff and a nonblank excerpt on that line. GitHub uses `LEFT` for deletions and `RIGHT` for additions and context. Recheck the anchor and revision before any future publish. Invalid coordinates or mismatched quotes invalidate the local structured result because converting them to general findings would conceal faulty evidence. [GitHub review comment coordinates](https://docs.github.com/en/rest/pulls/comments#create-a-review-comment-for-a-pull-request)
 - **General.** A finding with no meaningful inline anchor uses a null location and still cites an excerpt in the approved diff. This maps to a PR review body or local general finding without a corresponding review thread. A summary or malformed response on its own cannot establish a clean result.
-- **Completion.** An explicit empty findings array is admissible as an advisory observation. A successful exit, managed check run or apparent approval alone cannot satisfy the [authenticated completion contract](../development/review-outcomes.md). Matching an excerpt proves grounding in the input, while correctness and completeness still require independent evaluation.
+- **Completion.** An explicit empty findings array is admissible as an advisory observation. A successful exit, managed check run or apparent approval alone cannot satisfy the [authenticated completion contract](../development/review-outcomes.md). The existing validator matches excerpts by substring, which shows only that the excerpt appears in the diff: a short excerpt such as `;` can match unrelated lines. A production adapter needs a minimum excerpt length or a whole-token match first. Correctness and completeness still require independent evaluation.
 
 ## Cost and fallback
 
@@ -44,9 +44,9 @@ Run the offline replay with JDK 27:
 ./gradlew --offline test --tests '*ClaudeCodeReviewSpikeTest'
 ```
 
-The [13 passing fixture cases](../../src/test/java/io/github/stevdrey/prrevieworchestrator/adapters/ai/ClaudeCodeReviewSpikeTest.java) replay hand-authored CLI result envelopes through the application's existing deep-review evidence validator. They check both diff sides and unlocated findings, explicit empty findings, a different head, invalid path/side/line and missing excerpts, and reject unsuccessful envelopes, prose-only output and nonzero process exits. This verifies normalization and rejection behavior locally.
+The [21 passing fixture cases](../../src/test/java/io/github/stevdrey/prrevieworchestrator/adapters/ai/ClaudeCodeReviewSpikeTest.java) replay hand-authored CLI result envelopes. Evidence checks run through the application's existing deep-review evidence validator: both diff sides and unlocated findings, explicit empty findings, a different head, an invalid path, a missing side, an out-of-range line, an excerpt not on the anchored line, blank or missing excerpts and non-matching general excerpts. The envelope checks (unsuccessful envelopes, prose-only and plain-text or truncated stdout, non-string fields and nonzero process exits) exercise only a gate defined in the test. That gate is a proposed adapter contract; no production Claude Code adapter enforces it yet.
 
-On 2026-11-30, `./gradlew --offline clean build` passed all **540 tests**, including the 13 replay cases, with no failures or skips.
+On 2026-11-30, `./gradlew --offline clean build` passed all **548 tests**, including the 21 replay cases, with no failures or skips.
 
 There were **zero live provider calls and USD 0 in provider spend for this spike**. The CLI was absent from the local PATH and package-registry DNS resolution failed in the sandbox. No provider credentials were provisioned for the test. Actual CLI flag compatibility and process containment, model finding quality, latency, GitHub posting, managed completion correlation and invoice-level attribution remain unverified.
 
