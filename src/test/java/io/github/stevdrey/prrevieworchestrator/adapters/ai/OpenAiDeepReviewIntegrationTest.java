@@ -43,6 +43,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.dao.DataAccessException;
@@ -87,6 +88,9 @@ class OpenAiDeepReviewIntegrationTest {
     private Duration delay;
     private String remoteHead;
     private String remoteBase;
+    private PullRequestId remotePr;
+    private boolean remoteOpen;
+    private boolean remoteDraft;
     private boolean revisionUnavailable;
     private Duration fencedApprovalDelay;
     private boolean approved;
@@ -116,6 +120,9 @@ class OpenAiDeepReviewIntegrationTest {
         lifecycle = new ReviewLifecycle(states, authorization);
         remoteHead = HEAD;
         remoteBase = BASE;
+        remotePr = PR;
+        remoteOpen = true;
+        remoteDraft = false;
         revisionUnavailable = false;
         fencedApprovalDelay = Duration.ZERO;
         approved = true;
@@ -236,21 +243,31 @@ class OpenAiDeepReviewIntegrationTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"base", "head", "unavailable"})
-    void remoteRevisionMustBeCurrentBeforeIterationLimitCanPauseThePr(String scenario) {
+    @CsvSource({
+        "base, STALE_HEAD",
+        "head, STALE_HEAD",
+        "unavailable, REMOTE_UNAVAILABLE",
+        "closed, PR_NOT_READY",
+        "draft, PR_NOT_READY",
+        "wrong PR, PR_NOT_READY"
+    })
+    void remoteRevisionMustBeCurrentBeforeIterationLimitCanPauseThePr(
+            String scenario, ReviewRequestFailure.Code expected) {
         var current = approveBaseline();
         jdbc.update("UPDATE review_requests SET iteration = 6 WHERE stage = 'BASELINE'");
         switch (scenario) {
             case "base" -> remoteBase = "c".repeat(40);
             case "head" -> remoteHead = "c".repeat(40);
             case "unavailable" -> revisionUnavailable = true;
+            case "closed" -> remoteOpen = false;
+            case "draft" -> remoteDraft = true;
+            case "wrong PR" -> remotePr = new PullRequestId(PR.scope(), PR.number() + 1);
             default -> fail("Unknown fixture scenario " + scenario);
         }
         var provider = provider(Duration.ofSeconds(3), () -> {});
 
         var denied = assertThrows(ReviewRequestFailure.class, () -> provider.review(input(current)));
-        assertEquals(revisionUnavailable ? ReviewRequestFailure.Code.REMOTE_UNAVAILABLE
-                : ReviewRequestFailure.Code.STALE_HEAD, denied.code());
+        assertEquals(expected, denied.code());
         assertEquals(current, lifecycle.find(PR).orElseThrow());
         assertEquals(0, jdbc.queryForObject("SELECT count(*) FROM review_requests WHERE stage = 'DEEP'", Integer.class));
         assertEquals(0, jdbc.queryForObject("SELECT count(*) FROM provider_usage_attempts", Integer.class));
@@ -651,7 +668,8 @@ class OpenAiDeepReviewIntegrationTest {
                 if (revisionUnavailable || failReadAfterSend && reads == 2) {
                     throw new ReviewRequestFailure(ReviewRequestFailure.Code.REMOTE_UNAVAILABLE);
                 }
-                return new Revision(pr, remoteBase, moveAfterSend && reads == 2 ? BASE : remoteHead, true, false);
+                return new Revision(remotePr, remoteBase, moveAfterSend && reads == 2 ? BASE : remoteHead,
+                        remoteOpen, remoteDraft);
             }
         };
     }
