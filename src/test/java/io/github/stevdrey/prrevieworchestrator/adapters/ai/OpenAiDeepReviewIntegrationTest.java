@@ -313,11 +313,20 @@ class OpenAiDeepReviewIntegrationTest {
     }
 
     @Test
-    void localVersionChangeAfterReservationBlocksSend() {
+    void localVersionChangeSettlesNotSentAndReplayUsesLedgerWhileRequestStaysReserved() {
         var state = approveBaseline();
         var provider = provider(Duration.ofSeconds(3), () -> step(state, CONFIRM_HEAD));
-        assertEquals(STALE, provider.review(input(state)).status());
+        var input = input(state);
+        var first = provider.review(input);
+        assertEquals(STALE, first.status());
+        assertEquals("RESERVED", deepRequestState());
         assertEquals("NOT_SENT", ledger("outcome", String.class));
+
+        var replay = provider.review(input);
+        assertEquals(GUARD_DENIED, replay.status());
+        assertEquals(first.requestId(), replay.requestId());
+        assertEquals("RESERVED", deepRequestState());
+        assertEquals(0L, ledger("charged_usd_micros", Long.class));
         assertEquals(0, posts.get());
     }
 

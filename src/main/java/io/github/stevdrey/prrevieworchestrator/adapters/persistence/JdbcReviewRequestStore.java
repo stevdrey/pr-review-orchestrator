@@ -93,8 +93,9 @@ public final class JdbcReviewRequestStore implements ReviewRequestStore, DeepRev
             // The caller authorizes duplicate reads; only a new reservation needs policy/budget approval.
             if (!existing.isEmpty()) {
                 var found = existing.getFirst();
-                if (request.trigger() == ReviewRequest.Trigger.APPROVED_DEEP_REVIEW && found.state() == State.RESERVED) {
-                    // A budget denial can leave an unused reservation. Only current input can claim it.
+                if (request.trigger() == ReviewRequest.Trigger.APPROVED_DEEP_REVIEW && found.state() == State.RESERVED
+                        && !hasMeteredDeepAttempt(request, found.id())) {
+                    // A budget denial leaves an unused reservation. An admitted attempt is handled by metering.
                     validateCurrent.accept(requireCurrentVisit(request));
                 }
                 // A planned retry reconciles START_REVIEW from a receipt committed by an earlier attempt.
@@ -260,6 +261,16 @@ public final class JdbcReviewRequestStore implements ReviewRequestStore, DeepRev
         var request = deepRequest(input);
         return reserveRequest(request, input.actorId(), RepositoryReviewPolicy.MAX_ITERATIONS, authorize,
                 current -> requireDeepBaseline(input, current), requireCurrentBeforePause, () -> {}).id();
+    }
+
+    private boolean hasMeteredDeepAttempt(ReviewRequest request, UUID id) {
+        var pr = request.pr();
+        return Boolean.TRUE.equals(jdbc.queryForObject("""
+                SELECT EXISTS (SELECT 1 FROM provider_usage_attempts
+                    WHERE invocation_id = ? AND ordinal = 1
+                      AND (installation_id, repository_id, pr_number, head_sha, provider) = (?, ?, ?, ?, ?))
+                """, Boolean.class, id, pr.scope().installationId(), pr.scope().repositoryId(), pr.number(),
+                request.headSha(), request.provider()));
     }
 
     /**
