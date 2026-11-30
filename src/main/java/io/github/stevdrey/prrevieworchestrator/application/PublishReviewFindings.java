@@ -35,7 +35,10 @@ public final class PublishReviewFindings {
         return store.publish(input, result, () -> repositories.requireAuthorized(input.pr().scope()),
                 guard -> {
                     requireApproved(input, result);
-                    return gateway.publish(result.requestId(), input, items, guard);
+                    return gateway.publish(result.requestId(), input, items, () -> {
+                        requireApproved(input, result);
+                        guard.run();
+                    });
                 });
     }
 

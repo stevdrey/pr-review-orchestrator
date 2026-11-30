@@ -6,6 +6,7 @@ import io.github.stevdrey.prrevieworchestrator.domain.FindingPublication.Status;
 import io.github.stevdrey.prrevieworchestrator.domain.ReviewRequestFailure;
 import io.github.stevdrey.prrevieworchestrator.ports.FindingPublicationStore;
 import java.time.Duration;
+import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -32,28 +33,31 @@ public final class JdbcFindingPublicationStore implements FindingPublicationStor
     }
 
     @Override
+    public Optional<Receipt> settledReceipt(DeepReview.Input input, DeepReview.Result result, Runnable authorize) {
+        requireIndependentTransaction();
+        try {
+            return transactions.execute(status -> {
+                PostgresDeadlines.apply(jdbc, CLAIM_TIMEOUT);
+                authorize.run();
+                return findReceipt(input, result, true);
+            });
+        } catch (RuntimeException failure) {
+            throw ReviewRequestFailure.sanitized(failure);
+        }
+    }
+
+    @Override
     public Receipt publish(DeepReview.Input input, DeepReview.Result result, Runnable authorize,
             Function<Runnable, Receipt> effect) {
-        if (TransactionSynchronizationManager.isActualTransactionActive()) throw new ReviewRequestFailure(POLICY_DENIED);
+        requireIndependentTransaction();
         var scope = input.pr().scope();
         try {
             Receipt previous = transactions.execute(status -> {
                 PostgresDeadlines.apply(jdbc, CLAIM_TIMEOUT);
                 authorize.run();
                 PostgresLocks.lockPr(jdbc, input.pr());
-                var rows = jdbc.query("""
-                        SELECT status, review_id FROM finding_publications
-                        WHERE (installation_id, repository_id, pr_number, base_sha, head_sha, provider)
-                            = (?, ?, ?, ?, ?, ?)
-                        """, (rs, row) -> {
-                            return switch (rs.getString("status")) {
-                                case "PUBLISHED" -> new Receipt(Status.DUPLICATE, rs.getLong("review_id"));
-                                case "HEAD_UNCONFIRMED" -> new Receipt(Status.HEAD_UNCONFIRMED, rs.getLong("review_id"));
-                                default -> throw new ReviewRequestFailure(OUTCOME_UNKNOWN);
-                            };
-                        }, scope.installationId(), scope.repositoryId(), input.pr().number(),
-                        input.baseSha(), input.headSha(), result.provider());
-                if (!rows.isEmpty()) return rows.getFirst();
+                var saved = findReceipt(input, result, false);
+                if (saved.isPresent()) return saved.orElseThrow();
                 requests.publicationGuard(input, result).run();
                 jdbc.update("""
                         INSERT INTO finding_publications (request_id, installation_id, repository_id, pr_number,
@@ -67,6 +71,25 @@ public final class JdbcFindingPublicationStore implements FindingPublicationStor
         } catch (RuntimeException failure) {
             throw ReviewRequestFailure.sanitized(failure);
         }
+    }
+
+    private Optional<Receipt> findReceipt(DeepReview.Input input, DeepReview.Result result, boolean settledOnly) {
+        var scope = input.pr().scope();
+        return jdbc.query("""
+                SELECT status, review_id FROM finding_publications
+                WHERE (installation_id, repository_id, pr_number, base_sha, head_sha, provider)
+                    = (?, ?, ?, ?, ?, ?)
+                  AND (NOT ? OR review_id IS NOT NULL)
+                """, (rs, row) -> switch (rs.getString("status")) {
+                    case "PUBLISHED" -> new Receipt(Status.DUPLICATE, rs.getLong("review_id"));
+                    case "HEAD_UNCONFIRMED" -> new Receipt(Status.HEAD_UNCONFIRMED, rs.getLong("review_id"));
+                    default -> throw new ReviewRequestFailure(OUTCOME_UNKNOWN);
+                }, scope.installationId(), scope.repositoryId(), input.pr().number(),
+                input.baseSha(), input.headSha(), result.provider(), settledOnly).stream().findFirst();
+    }
+
+    private void requireIndependentTransaction() {
+        if (TransactionSynchronizationManager.isActualTransactionActive()) throw new ReviewRequestFailure(POLICY_DENIED);
     }
 
     private Receipt send(DeepReview.Input input, DeepReview.Result result, Runnable authorize,

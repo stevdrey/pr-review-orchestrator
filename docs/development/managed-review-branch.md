@@ -23,7 +23,7 @@ FROM managed_review_branch_operations
 WHERE state IN ('PREPARING', 'IN_FLIGHT');
 ```
 
-A `PREPARING` permit has yet to cross the write guard. An authorized operator can stop the owning worker and remove the exact `PREPARING` row using its kind, operation ID and fence. Any concurrent transition to `IN_FLIGHT` makes that deletion inapplicable. Keep the two different outcomes distinct in incident records.
+A `PREPARING` permit has yet to cross the write guard. Stop the owning worker before recovering the exact row. For `ADVANCE`, remove only the exact `PREPARING` permit, matched by kind, repository, branch, operation ID and fence. For `PUBLISH`, run the [atomic recovery statement](recover-preparing-publication.sql) with those observed identifiers. It clears the branch permit and any matching V28 `ATTEMPTED` row created during that permit in one statement. Confirm that `branch_permits_cleared` is 1. A result of 0 requires investigation and leaves the journals intact. A concurrent transition to `IN_FLIGHT` prevents the deletion. Retain settled receipts and incident evidence.
 
 An ambiguous `ADVANCE` remains `IN_FLIGHT`. Invoke the approved `AdvanceManagedReviewBranch.confirm` with the original command to test positive evidence. The protected ref must point to the exact new SHA. Recovery records the advance without resending the PATCH. An observation of the old SHA leaves the permit held.
 

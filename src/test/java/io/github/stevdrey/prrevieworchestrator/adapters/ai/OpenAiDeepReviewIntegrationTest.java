@@ -51,6 +51,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -229,19 +230,7 @@ class OpenAiDeepReviewIntegrationTest {
     void publicationCommitsManagedPermitBeforeEffectAndRetainsItAfterReceiptLoss() {
         var input = input(approveBaseline());
         var result = provider(Duration.ofSeconds(3), () -> {}).review(input);
-        var branch = new ManagedReviewBranch(PR.scope().repositoryId(), "review/fixture");
-        var gate = new JdbcManagedBranchGate(jdbc, manager);
-        var protectedBranch = new ManagedBranchAuthority() {
-            @Override public void requireExclusiveWriter(ManagedReviewBranch observed, long writerAppId) {
-                assertEquals(branch, observed);
-                assertEquals(42L, writerAppId);
-            }
-            @Override public void requireAdvanceApproved(ManagedReviewBranch observed, ManagedReviewBranch.Advance command) {
-                throw new AssertionError("unexpected branch advance");
-            }
-        };
-        var store = new ManagedFindingPublication(PR.scope(), branch, 42, protectedBranch, gate,
-                new JdbcFindingPublicationStore(jdbc, manager, states));
+        var store = managedPublications();
         var sends = new AtomicInteger();
         var publisher = new PublishReviewFindings(authorization, (bundle, review) -> {}, store,
                 (request, bundle, findings, guard) -> {
@@ -265,6 +254,93 @@ class OpenAiDeepReviewIntegrationTest {
         assertEquals(1, sends.get());
         assertEquals("ATTEMPTED", jdbc.queryForObject("SELECT status FROM finding_publications", String.class));
         assertEquals("IN_FLIGHT", jdbc.queryForObject("SELECT state FROM managed_review_branch_operations", String.class));
+    }
+
+    @Test
+    void publicationRechecksRevocationAfterGatewayPreparationBeforeConsumingEitherPermit() {
+        var input = input(approveBaseline());
+        var result = provider(Duration.ofSeconds(3), () -> {}).review(input);
+        var allowed = new AtomicBoolean(true);
+        var sends = new AtomicInteger();
+        var publisher = new PublishReviewFindings(authorization, (bundle, review) -> {
+            if (!allowed.get()) throw new AuthorizationDenied();
+        }, managedPublications(), (request, bundle, findings, guard) -> {
+            allowed.set(false); // Revocation while the gateway performs remote preflight.
+            guard.run();
+            sends.incrementAndGet();
+            return new FindingPublication.Receipt(FindingPublication.Status.PUBLISHED, 85L);
+        });
+        assertThrows(AuthorizationDenied.class, () -> publisher.publish(input, result));
+        assertEquals(0, sends.get());
+        assertEquals(0, jdbc.queryForObject("SELECT count(*) FROM finding_publications", Integer.class));
+        assertEquals(0, jdbc.queryForObject("SELECT count(*) FROM managed_review_branch_operations", Integer.class));
+    }
+
+    @Test
+    void publicationReturnsUnconfirmedReceiptWithoutReleasingTheManagedBranch() throws Exception {
+        var input = input(approveBaseline());
+        var result = provider(Duration.ofSeconds(3), () -> {}).review(input);
+        var receipt = new FindingPublication.Receipt(FindingPublication.Status.HEAD_UNCONFIRMED, 85L);
+        var publisher = new PublishReviewFindings(authorization, (bundle, review) -> {}, managedPublications(),
+                (request, bundle, findings, guard) -> { guard.run(); return receipt; });
+        assertEquals(receipt, publisher.publish(input, result));
+
+        var allowed = new AtomicBoolean(false);
+        var restarted = new PublishReviewFindings(authorization, (bundle, review) -> {
+            if (!allowed.get()) throw new AuthorizationDenied();
+        }, managedPublications(), (request, bundle, findings, guard) -> { throw new AssertionError("replay dispatched"); });
+        assertThrows(AuthorizationDenied.class, () -> restarted.publish(input, result));
+        allowed.set(true);
+        assertEquals(receipt, restarted.publish(input, result));
+        assertEquals("IN_FLIGHT", jdbc.queryForObject("SELECT state FROM managed_review_branch_operations", String.class));
+        var fence = jdbc.queryForObject("SELECT fence FROM managed_review_branch_operations", UUID.class);
+        assertEquals(Map.of("branch_permits_cleared", 0L, "publication_attempts_cleared", 0L),
+                recoverPreparingPublication(result.requestId(), fence));
+    }
+
+    @Test
+    void publicationRecoveryClearsBothPreSendPermitsAndRejectsTheWrongFence() throws Exception {
+        var input = input(approveBaseline());
+        var result = provider(Duration.ofSeconds(3), () -> {}).review(input);
+        var interrupted = new PublishReviewFindings(authorization, (bundle, review) -> {}, managedPublications(),
+                (request, bundle, findings, guard) -> { throw new AssertionError("worker stopped in preflight"); });
+        assertThrows(AssertionError.class, () -> interrupted.publish(input, result));
+        assertEquals("PREPARING", jdbc.queryForObject("SELECT state FROM managed_review_branch_operations", String.class));
+        assertEquals("ATTEMPTED", jdbc.queryForObject("SELECT status FROM finding_publications", String.class));
+        var fence = jdbc.queryForObject("SELECT fence FROM managed_review_branch_operations", UUID.class);
+
+        assertEquals(Map.of("branch_permits_cleared", 0L, "publication_attempts_cleared", 0L),
+                recoverPreparingPublication(result.requestId(), UUID.randomUUID()));
+        assertEquals(Map.of("branch_permits_cleared", 1L, "publication_attempts_cleared", 1L),
+                recoverPreparingPublication(result.requestId(), fence));
+
+        var receipt = new FindingPublication.Receipt(FindingPublication.Status.PUBLISHED, 86L);
+        var restarted = new PublishReviewFindings(authorization, (bundle, review) -> {}, managedPublications(),
+                (request, bundle, findings, guard) -> { guard.run(); return receipt; });
+        assertEquals(receipt, restarted.publish(input, result));
+    }
+
+    private Map<String, Object> recoverPreparingPublication(UUID request, UUID fence) throws Exception {
+        var sql = Files.readString(Path.of("docs/development/recover-preparing-publication.sql"));
+        return new NamedParameterJdbcTemplate(jdbc).queryForMap(sql, Map.of(
+                "repository_id", PR.scope().repositoryId(), "branch_name", "review/fixture",
+                "request_id", request, "fence", fence));
+    }
+
+    private ManagedFindingPublication managedPublications() {
+        var branch = new ManagedReviewBranch(PR.scope().repositoryId(), "review/fixture");
+        var gate = new JdbcManagedBranchGate(jdbc, manager);
+        var protectedBranch = new ManagedBranchAuthority() {
+            @Override public void requireExclusiveWriter(ManagedReviewBranch observed, long writerAppId) {
+                assertEquals(branch, observed);
+                assertEquals(42L, writerAppId);
+            }
+            @Override public void requireAdvanceApproved(ManagedReviewBranch observed, ManagedReviewBranch.Advance command) {
+                throw new AssertionError("unexpected branch advance");
+            }
+        };
+        return new ManagedFindingPublication(PR.scope(), branch, 42, protectedBranch, gate,
+                new JdbcFindingPublicationStore(jdbc, manager, states));
     }
 
     @Test
