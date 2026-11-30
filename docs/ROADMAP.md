@@ -38,6 +38,8 @@ Issue #30 adds a private [review observability dashboard and operator alert feed
 
 Issue #31 adds an opt-in [OpenAI Responses adapter](development/openai-deep-review.md) with SHA-bound structured findings, baseline and policy gates, and shared provider metering. Live input acquisition, result ingestion and provider billing verification require deployment integrations.
 
+Issue #32 evaluates [Claude Code as an independent review provider](spikes/issue-32-claude-code-review.md). Offline replay validates inline and general finding evidence. Production integration is deferred pending verified isolation, live evidence quality and bounded usage.
+
 | Phase | Priority | Outcome | Exit condition |
 | --- | --- | --- | --- |
 | [EPIC 1](https://github.com/stevdrey/pr-review-orchestrator/issues/1) — Foundations & GitHub App | P0 | Java 27 / Spring Boot skeleton, Postgres/Flyway, verified GitHub webhooks, durable event inbox | Replay and unauthorized events do not cause duplicate/unauthorized actions |
