@@ -83,6 +83,7 @@ The bootstrap contains PostgreSQL/Flyway schema, database integration tests and 
 - [Codex attribution spike and test protocol](docs/spikes/issue-14-codex-attribution.md)
 - [Work and Dot MCP Events compatibility spike](docs/spikes/issue-24-mcp-events.md)
 - [Decisions API advisory routing spike](docs/spikes/issue-29-decisions-routing.md)
+- [Claude Code independent review spike](docs/spikes/issue-32-claude-code-review.md)
 - [Per-review accounting investigation and counter experiment](docs/spikes/issue-42-review-accounting.md)
 - [Contributing](CONTRIBUTING.md)
 - [Agent instructions](AGENTS.md) and [skills](.agents/skills/README.md)
