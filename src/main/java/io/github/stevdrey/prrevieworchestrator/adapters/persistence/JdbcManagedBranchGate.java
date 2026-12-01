@@ -95,9 +95,10 @@ public final class JdbcManagedBranchGate implements ManagedBranchGate {
             if (entered.get() && failure instanceof ReviewRequestFailure known && known.code() == REMOTE_REJECTED) {
                 // GitHub definitively refused the write, so nothing changed remotely. Release the exact permit.
                 try {
+                    if (permit.next() != null) recordAdvanceRejection(permit);
                     release(permit, "IN_FLIGHT");
                 } catch (RuntimeException ignored) {
-                    if (permit.next() == null) throw new ReviewRequestFailure(HUMAN_INTERVENTION_REQUIRED);
+                    throw new ReviewRequestFailure(HUMAN_INTERVENTION_REQUIRED);
                 }
                 throw new ReviewRequestFailure(REMOTE_REJECTED);
             }
@@ -162,6 +163,16 @@ public final class JdbcManagedBranchGate implements ManagedBranchGate {
     private void release(Permit permit, String state) {
         transaction(() -> {
             delete(permit, state);
+            return null;
+        });
+    }
+
+    private void recordAdvanceRejection(Permit permit) {
+        transaction(() -> {
+            changed(jdbc.update("""
+                    UPDATE managed_review_branch_operations SET advance_rejected_at = clock_timestamp()
+                    WHERE kind = 'ADVANCE' AND operation_id = ? AND fence = ? AND state = 'IN_FLIGHT'
+                    """, permit.id(), permit.fence()));
             return null;
         });
     }

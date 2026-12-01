@@ -40,6 +40,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.testcontainers.junit.jupiter.Container;
@@ -240,12 +241,14 @@ class ManagedReviewBranchIntegrationTest {
     }
 
     @Test
-    void unchangedRefCannotClearAnAmbiguousAdvance() {
+    void unchangedRefCannotClearAnAmbiguousAdvance() throws IOException {
         dropAdvanceBeforeApplying = true;
         var command = command();
         assertDenied(OUTCOME_UNKNOWN, () -> advance().advance(command));
         assertDenied(OUTCOME_UNKNOWN, () -> advance().confirm(command));
         assertHeld("ADVANCE");
+        var fence = jdbc.queryForObject("SELECT fence FROM managed_review_branch_operations", UUID.class);
+        assertEquals(0L, recoverRejectedAdvance(command.id(), fence));
         assertDenied(OUTCOME_UNKNOWN, this::publish);
         assertEquals(1, patches.get());
         assertEquals(HEAD, remoteHead);
@@ -261,6 +264,38 @@ class ManagedReviewBranchIntegrationTest {
         assertTrue(advance().advance(command()));
         assertEquals(NEXT, remoteHead);
         assertEquals(2, patches.get());
+    }
+
+    @Test
+    void rejectedAdvanceCanRecoverItsExactFenceWhenReleaseFails() throws IOException {
+        rejectAdvance = true;
+        var command = command();
+        jdbc.execute("""
+                CREATE FUNCTION fail_advance_delete() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN RAISE EXCEPTION 'fixture cleanup failure'; END;
+                $$
+                """);
+        jdbc.execute("""
+                CREATE TRIGGER fail_advance_delete BEFORE DELETE ON managed_review_branch_operations
+                FOR EACH ROW EXECUTE FUNCTION fail_advance_delete()
+                """);
+        try {
+            assertDenied(HUMAN_INTERVENTION_REQUIRED, () -> advance().advance(command));
+        } finally {
+            jdbc.execute("DROP TRIGGER fail_advance_delete ON managed_review_branch_operations");
+            jdbc.execute("DROP FUNCTION fail_advance_delete()");
+        }
+        assertHeld("ADVANCE");
+        var fence = jdbc.queryForObject("SELECT fence FROM managed_review_branch_operations", UUID.class);
+        assertTrue(jdbc.queryForObject(
+                "SELECT advance_rejected_at IS NOT NULL FROM managed_review_branch_operations", Boolean.class));
+        assertDenied(OUTCOME_UNKNOWN, () -> advance().advance(command));
+        assertEquals(HEAD, remoteHead);
+        assertEquals(1, patches.get());
+        assertEquals(0L, recoverRejectedAdvance(command.id(), UUID.randomUUID()));
+        assertEquals(1L, recoverRejectedAdvance(command.id(), fence));
+        assertEquals(0L, recoverRejectedAdvance(command.id(), fence));
+        assertEquals(1, patches.get());
     }
 
     @Test
@@ -320,6 +355,13 @@ class ManagedReviewBranchIntegrationTest {
     private void assertHeld(String kind) {
         assertEquals(Map.of("kind", kind, "state", "IN_FLIGHT"), jdbc.queryForMap(
                 "SELECT kind, state FROM managed_review_branch_operations"));
+    }
+
+    private long recoverRejectedAdvance(UUID operation, UUID fence) throws IOException {
+        var sql = Files.readString(Path.of("docs/development/recover-rejected-advance.sql"));
+        return new NamedParameterJdbcTemplate(jdbc).queryForObject(sql, Map.of(
+                "repository_id", BRANCH.repositoryId(), "branch_name", BRANCH.name(),
+                "operation_id", operation, "fence", fence), Long.class);
     }
 
     private FindingPublication.Receipt publish() {

@@ -51,22 +51,8 @@ public final class JdbcFindingPublicationStore implements FindingPublicationStor
     public Receipt publish(DeepReview.Input input, DeepReview.Result result, Runnable authorize,
             Function<Runnable, Receipt> effect) {
         requireIndependentTransaction();
-        var scope = input.pr().scope();
         try {
-            Receipt previous = transactions.execute(status -> {
-                PostgresDeadlines.apply(jdbc, CLAIM_TIMEOUT);
-                authorize.run();
-                PostgresLocks.lockPr(jdbc, input.pr());
-                var saved = findReceipt(input, result, false);
-                if (saved.isPresent()) return saved.orElseThrow();
-                requests.publicationGuard(input, result).run();
-                jdbc.update("""
-                        INSERT INTO finding_publications (request_id, installation_id, repository_id, pr_number,
-                            base_sha, head_sha, provider) VALUES (?, ?, ?, ?, ?, ?, ?)
-                        """, result.requestId(), scope.installationId(), scope.repositoryId(), input.pr().number(),
-                        input.baseSha(), input.headSha(), result.provider());
-                return null;
-            });
+            var previous = claim(input, result, authorize);
             if (previous != null) return previous;
             return send(input, result, authorize, effect);
         } catch (CleanupUnconfirmed failure) {
@@ -74,6 +60,47 @@ public final class JdbcFindingPublicationStore implements FindingPublicationStor
         } catch (RuntimeException failure) {
             throw ReviewRequestFailure.sanitized(failure);
         }
+    }
+
+    private Receipt claim(DeepReview.Input input, DeepReview.Result result, Runnable authorize) {
+        var scope = input.pr().scope();
+        var insertStarted = new AtomicBoolean();
+        try {
+            return transactions.execute(status -> {
+                PostgresDeadlines.apply(jdbc, CLAIM_TIMEOUT);
+                authorize.run();
+                PostgresLocks.lockPr(jdbc, input.pr());
+                var saved = findReceipt(input, result, false);
+                if (saved.isPresent()) return saved.orElseThrow();
+                requests.publicationGuard(input, result).run();
+                insertStarted.set(true);
+                jdbc.update("""
+                        INSERT INTO finding_publications (request_id, installation_id, repository_id, pr_number,
+                            base_sha, head_sha, provider) VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """, result.requestId(), scope.installationId(), scope.repositoryId(), input.pr().number(),
+                        input.baseSha(), input.headSha(), result.provider());
+                return null;
+            });
+        } catch (RuntimeException failure) {
+            if (insertStarted.get()) requireClaimAbsent(input, result);
+            throw failure;
+        }
+    }
+
+    private void requireClaimAbsent(DeepReview.Input input, DeepReview.Result result) {
+        try {
+            var present = transactions.execute(status -> {
+                PostgresDeadlines.apply(jdbc, CLAIM_TIMEOUT);
+                // The inserting transaction owns the same lock through COMMIT or rollback.
+                PostgresLocks.lockPr(jdbc, input.pr());
+                return jdbc.queryForObject("SELECT EXISTS (SELECT 1 FROM finding_publications WHERE request_id = ?)",
+                        Boolean.class, result.requestId());
+            });
+            if (Boolean.FALSE.equals(present)) return;
+        } catch (RuntimeException ignored) {
+            // An unavailable read cannot establish rollback.
+        }
+        throw new CleanupUnconfirmed();
     }
 
     private Optional<Receipt> findReceipt(DeepReview.Input input, DeepReview.Result result, boolean settledOnly) {
@@ -159,7 +186,7 @@ public final class JdbcFindingPublicationStore implements FindingPublicationStor
     private void recordRejection(DeepReview.Result result) {
         transactions.executeWithoutResult(status -> {
             PostgresDeadlines.apply(jdbc, CLAIM_TIMEOUT);
-            jdbc.update("""
+            int recorded = jdbc.update("""
                     UPDATE managed_review_branch_operations b SET publication_rejected_at = clock_timestamp()
                     FROM finding_publications p
                     WHERE b.kind = 'PUBLISH' AND b.state = 'IN_FLIGHT' AND b.operation_id = ?
@@ -167,6 +194,7 @@ public final class JdbcFindingPublicationStore implements FindingPublicationStor
                       AND p.head_sha = b.expected_head AND p.status = 'ATTEMPTED'
                       AND p.attempted_at >= b.created_at
                     """, result.requestId());
+            if (recorded != 1) throw new CleanupUnconfirmed();
         });
     }
 }

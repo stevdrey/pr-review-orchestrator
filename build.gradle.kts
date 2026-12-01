@@ -50,6 +50,8 @@ tasks.withType<Test> {
     useJUnitPlatform()
     inputs.file(layout.projectDirectory.file("docs/development/recover-preparing-publication.sql"))
         .withPathSensitivity(PathSensitivity.RELATIVE)
+    inputs.file(layout.projectDirectory.file("docs/development/recover-rejected-advance.sql"))
+        .withPathSensitivity(PathSensitivity.RELATIVE)
     inputs.file(composeFile)
     inputs.file(decisionsSpikeCapture).withPathSensitivity(PathSensitivity.RELATIVE)
     inputs.file(reviewObservabilityDashboard).withPathSensitivity(PathSensitivity.RELATIVE)

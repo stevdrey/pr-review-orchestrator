@@ -55,6 +55,8 @@ import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionSystemException;
+import org.springframework.transaction.support.DefaultTransactionStatus;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.postgresql.PostgreSQLContainer;
@@ -382,6 +384,86 @@ class OpenAiDeepReviewIntegrationTest {
         assertEquals(0, jdbc.queryForObject("SELECT count(*) FROM managed_review_branch_operations", Integer.class));
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void publicationClaimFailureReleasesOnlyAfterConfirmedRollback(boolean committed) throws Exception {
+        var input = input(approveBaseline());
+        var result = provider(Duration.ofSeconds(3), () -> {}).review(input);
+        var fence = new AtomicReference<UUID>();
+        var faultingManager = new DataSourceTransactionManager(source) {
+            @Override
+            protected void doCommit(DefaultTransactionStatus status) {
+                if (fence.get() == null && Boolean.TRUE.equals(jdbc.queryForObject(
+                        "SELECT EXISTS (SELECT 1 FROM finding_publications WHERE request_id = ?)",
+                        Boolean.class, result.requestId()))) {
+                    fence.set(jdbc.queryForObject("SELECT fence FROM managed_review_branch_operations", UUID.class));
+                    if (committed) super.doCommit(status);
+                    else super.doRollback(status);
+                    throw new TransactionSystemException("fixture lost claim commit acknowledgment");
+                }
+                super.doCommit(status);
+            }
+        };
+        var publisher = new PublishReviewFindings(authorization, (bundle, review) -> {},
+                managedPublications(faultingManager), (request, bundle, findings, guard) -> {
+                    throw new AssertionError("claim failure dispatched");
+                });
+        var code = committed ? ReviewRequestFailure.Code.HUMAN_INTERVENTION_REQUIRED
+                : ReviewRequestFailure.Code.STORE_UNAVAILABLE;
+        assertEquals(code, assertThrows(ReviewRequestFailure.class, () -> publisher.publish(input, result)).code());
+        assertNotNull(fence.get());
+        if (committed) {
+            assertEquals("ATTEMPTED", jdbc.queryForObject("SELECT status FROM finding_publications", String.class));
+            assertEquals(Map.of("fence", fence.get(), "state", "PREPARING"), jdbc.queryForMap(
+                    "SELECT fence, state FROM managed_review_branch_operations"));
+            assertEquals(ReviewRequestFailure.Code.OUTCOME_UNKNOWN,
+                    assertThrows(ReviewRequestFailure.class, () -> publisher.publish(input, result)).code());
+            assertEquals(Map.of("branch_permits_cleared", 1L, "publication_attempts_cleared", 1L),
+                    recoverPreparingPublication(result.requestId(), fence.get()));
+        }
+        assertEquals(0, jdbc.queryForObject("SELECT count(*) FROM finding_publications", Integer.class));
+        assertEquals(0, jdbc.queryForObject("SELECT count(*) FROM managed_review_branch_operations", Integer.class));
+    }
+
+    @Test
+    void publicationKeepsAttemptWhenRejectionEvidenceUpdatesNoRow() throws Exception {
+        var input = input(approveBaseline());
+        var result = provider(Duration.ofSeconds(3), () -> {}).review(input);
+        var fence = new AtomicReference<UUID>();
+        var publisher = new PublishReviewFindings(authorization, (bundle, review) -> {}, managedPublications(),
+                (request, bundle, findings, guard) -> {
+                    guard.run();
+                    assertNull(fence.getAndSet(jdbc.queryForObject(
+                            "SELECT fence FROM managed_review_branch_operations", UUID.class)));
+                    throw new ReviewRequestFailure(ReviewRequestFailure.Code.REMOTE_REJECTED);
+                });
+        jdbc.execute("""
+                CREATE FUNCTION skip_rejection_update() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN RETURN NULL; END;
+                $$
+                """);
+        jdbc.execute("""
+                CREATE TRIGGER skip_rejection_update BEFORE UPDATE OF publication_rejected_at
+                ON managed_review_branch_operations FOR EACH ROW EXECUTE FUNCTION skip_rejection_update()
+                """);
+        try {
+            assertEquals(ReviewRequestFailure.Code.HUMAN_INTERVENTION_REQUIRED,
+                    assertThrows(ReviewRequestFailure.class, () -> publisher.publish(input, result)).code());
+        } finally {
+            jdbc.execute("DROP TRIGGER skip_rejection_update ON managed_review_branch_operations");
+            jdbc.execute("DROP FUNCTION skip_rejection_update()");
+        }
+        assertEquals("ATTEMPTED", jdbc.queryForObject("SELECT status FROM finding_publications", String.class));
+        assertEquals(Map.of("fence", fence.get(), "state", "IN_FLIGHT", "rejected", false), jdbc.queryForMap("""
+                SELECT fence, state, publication_rejected_at IS NOT NULL AS rejected
+                FROM managed_review_branch_operations
+                """));
+        assertEquals(Map.of("branch_permits_cleared", 0L, "publication_attempts_cleared", 0L),
+                recoverPreparingPublication(result.requestId(), fence.get()));
+        assertEquals(ReviewRequestFailure.Code.OUTCOME_UNKNOWN,
+                assertThrows(ReviewRequestFailure.class, () -> publisher.publish(input, result)).code());
+    }
+
     @Test
     void publicationRejectionEvidenceSurvivesAttemptCleanupWhenBranchReleaseFails() throws Exception {
         var input = input(approveBaseline());
@@ -491,6 +573,10 @@ class OpenAiDeepReviewIntegrationTest {
     }
 
     private ManagedFindingPublication managedPublications() {
+        return managedPublications(manager);
+    }
+
+    private ManagedFindingPublication managedPublications(PlatformTransactionManager publicationManager) {
         var branch = new ManagedReviewBranch(PR.scope().repositoryId(), "review/fixture");
         var gate = new JdbcManagedBranchGate(jdbc, manager);
         var protectedBranch = new ManagedBranchAuthority() {
@@ -503,7 +589,7 @@ class OpenAiDeepReviewIntegrationTest {
             }
         };
         return new ManagedFindingPublication(PR.scope(), branch, 42, protectedBranch, gate,
-                new JdbcFindingPublicationStore(jdbc, manager, states));
+                new JdbcFindingPublicationStore(jdbc, publicationManager, states));
     }
 
     @Test
