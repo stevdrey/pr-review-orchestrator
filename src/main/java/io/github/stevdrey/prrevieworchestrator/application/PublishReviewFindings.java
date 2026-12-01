@@ -2,6 +2,7 @@ package io.github.stevdrey.prrevieworchestrator.application;
 
 import io.github.stevdrey.prrevieworchestrator.domain.DeepReview;
 import io.github.stevdrey.prrevieworchestrator.domain.FindingPublication;
+import io.github.stevdrey.prrevieworchestrator.domain.FindingPublication.CleanupUnconfirmed;
 import io.github.stevdrey.prrevieworchestrator.domain.FindingPublication.Receipt;
 import io.github.stevdrey.prrevieworchestrator.domain.ReviewRequestFailure;
 import io.github.stevdrey.prrevieworchestrator.domain.AuthorizationDenied;
@@ -12,6 +13,7 @@ import io.github.stevdrey.prrevieworchestrator.ports.FindingPublicationStore;
 
 import static io.github.stevdrey.prrevieworchestrator.domain.FindingPublication.Status.EMPTY;
 import static io.github.stevdrey.prrevieworchestrator.domain.ReviewRequestFailure.Code.ACTOR_DENIED;
+import static io.github.stevdrey.prrevieworchestrator.domain.ReviewRequestFailure.Code.HUMAN_INTERVENTION_REQUIRED;
 
 /** Internal, explicitly authorized entry point. Webhook handlers do not call it. */
 public final class PublishReviewFindings {
@@ -32,14 +34,18 @@ public final class PublishReviewFindings {
         var items = FindingPublication.validate(input, result);
         requireApproved(input, result);
         if (items.isEmpty()) return new Receipt(EMPTY, null);
-        return store.publish(input, result, () -> repositories.requireAuthorized(input.pr().scope()),
-                guard -> {
-                    requireApproved(input, result);
-                    return gateway.publish(result.requestId(), input, items, () -> {
+        try {
+            return store.publish(input, result, () -> repositories.requireAuthorized(input.pr().scope()),
+                    guard -> {
                         requireApproved(input, result);
-                        guard.run();
+                        return gateway.publish(result.requestId(), input, items, () -> {
+                            requireApproved(input, result);
+                            guard.run();
+                        });
                     });
-                });
+        } catch (CleanupUnconfirmed failure) {
+            throw new ReviewRequestFailure(HUMAN_INTERVENTION_REQUIRED);
+        }
     }
 
     private void requireApproved(DeepReview.Input input, DeepReview.Result result) {

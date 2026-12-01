@@ -1,5 +1,6 @@
 package io.github.stevdrey.prrevieworchestrator.adapters.persistence;
 
+import io.github.stevdrey.prrevieworchestrator.domain.FindingPublication.CleanupUnconfirmed;
 import io.github.stevdrey.prrevieworchestrator.domain.ManagedReviewBranch;
 import io.github.stevdrey.prrevieworchestrator.domain.ManagedReviewBranch.Advance;
 import io.github.stevdrey.prrevieworchestrator.domain.ReviewRequestFailure;
@@ -85,12 +86,19 @@ public final class JdbcManagedBranchGate implements ManagedBranchGate {
             });
             if (permit.next() != null && !entered.get()) throw new ReviewRequestFailure(OUTCOME_UNKNOWN);
         } catch (RuntimeException failure) {
+            if (acquired && permit.next() == null && failure instanceof CleanupUnconfirmed) {
+                throw new ReviewRequestFailure(HUMAN_INTERVENTION_REQUIRED);
+            }
             if (acquired && !entered.get()) {
                 try { finish(permit, false); } catch (RuntimeException ignored) { /* Preserve the permit. */ }
             }
             if (entered.get() && failure instanceof ReviewRequestFailure known && known.code() == REMOTE_REJECTED) {
                 // GitHub definitively refused the write, so nothing changed remotely. Release the exact permit.
-                try { release(permit, "IN_FLIGHT"); } catch (RuntimeException ignored) { /* Preserve the permit. */ }
+                try {
+                    release(permit, "IN_FLIGHT");
+                } catch (RuntimeException ignored) {
+                    if (permit.next() == null) throw new ReviewRequestFailure(HUMAN_INTERVENTION_REQUIRED);
+                }
                 throw new ReviewRequestFailure(REMOTE_REJECTED);
             }
             if (entered.get()) throw new ReviewRequestFailure(OUTCOME_UNKNOWN);

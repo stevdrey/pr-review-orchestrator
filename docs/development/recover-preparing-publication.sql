@@ -1,11 +1,11 @@
--- Run only after stopping the worker that owned the observed PREPARING permit.
+-- Run only after stopping the worker that owned the observed publication permit.
 -- Bind repository_id, branch_name, request_id and fence from the inspected V29 row.
 WITH cleared AS (
     DELETE FROM managed_review_branch_operations b
     WHERE b.kind = 'PUBLISH'
       AND b.repository_id = :repository_id AND b.branch_name = :branch_name
       AND b.operation_id = :request_id AND b.fence = :fence
-      AND b.state = 'PREPARING'
+      AND (b.state = 'PREPARING' OR (b.state = 'IN_FLIGHT' AND b.publication_rejected_at IS NOT NULL))
       AND NOT EXISTS (
           SELECT 1 FROM finding_publications p
           WHERE p.request_id = b.operation_id AND p.status = 'ATTEMPTED'

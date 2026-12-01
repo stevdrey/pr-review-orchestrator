@@ -227,7 +227,7 @@ class OpenAiDeepReviewIntegrationTest {
     }
 
     @Test
-    void publicationCommitsManagedPermitBeforeEffectAndRetainsItAfterReceiptLoss() {
+    void publicationCommitsManagedPermitBeforeEffectAndRetainsItAfterReceiptLoss() throws Exception {
         var input = input(approveBaseline());
         var result = provider(Duration.ofSeconds(3), () -> {}).review(input);
         var store = managedPublications();
@@ -254,6 +254,10 @@ class OpenAiDeepReviewIntegrationTest {
         assertEquals(1, sends.get());
         assertEquals("ATTEMPTED", jdbc.queryForObject("SELECT status FROM finding_publications", String.class));
         assertEquals("IN_FLIGHT", jdbc.queryForObject("SELECT state FROM managed_review_branch_operations", String.class));
+        var fence = jdbc.queryForObject("SELECT fence FROM managed_review_branch_operations", UUID.class);
+        assertEquals(Map.of("branch_permits_cleared", 0L, "publication_attempts_cleared", 0L),
+                recoverPreparingPublication(result.requestId(), fence));
+        assertEquals("ATTEMPTED", jdbc.queryForObject("SELECT status FROM finding_publications", String.class));
     }
 
     @Test
@@ -321,6 +325,140 @@ class OpenAiDeepReviewIntegrationTest {
         assertEquals(2, sends.get());
         assertEquals("BASE_UNCONFIRMED", jdbc.queryForObject("SELECT status FROM finding_publications", String.class));
         assertEquals(0, jdbc.queryForObject("SELECT count(*) FROM managed_review_branch_operations", Integer.class));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void publicationKeepsExactFenceWhenAttemptCleanupFails(boolean rejected) throws Exception {
+        var input = input(approveBaseline());
+        var result = provider(Duration.ofSeconds(3), () -> {}).review(input);
+        var sends = new AtomicInteger();
+        var fence = new AtomicReference<UUID>();
+        var allowed = new AtomicBoolean(true);
+        var publisher = new PublishReviewFindings(authorization, (bundle, review) -> {
+            if (!allowed.get()) throw new AuthorizationDenied();
+        }, managedPublications(),
+                (request, bundle, findings, guard) -> {
+                    fence.set(jdbc.queryForObject("SELECT fence FROM managed_review_branch_operations", UUID.class));
+                    if (!rejected) allowed.set(false);
+                    guard.run();
+                    sends.incrementAndGet();
+                    throw new ReviewRequestFailure(ReviewRequestFailure.Code.REMOTE_REJECTED);
+                });
+        failDeletesOn("finding_publications");
+        try {
+            assertEquals(ReviewRequestFailure.Code.HUMAN_INTERVENTION_REQUIRED,
+                    assertThrows(ReviewRequestFailure.class, () -> publisher.publish(input, result)).code());
+            assertEquals(fence.get(), jdbc.queryForObject("SELECT fence FROM managed_review_branch_operations", UUID.class));
+            assertEquals(rejected ? "IN_FLIGHT" : "PREPARING",
+                    jdbc.queryForObject("SELECT state FROM managed_review_branch_operations", String.class));
+            assertEquals(rejected, jdbc.queryForObject(
+                    "SELECT publication_rejected_at IS NOT NULL FROM managed_review_branch_operations", Boolean.class));
+            assertEquals("ATTEMPTED", jdbc.queryForObject("SELECT status FROM finding_publications", String.class));
+            allowed.set(true);
+            assertEquals(ReviewRequestFailure.Code.OUTCOME_UNKNOWN,
+                    assertThrows(ReviewRequestFailure.class, () -> publisher.publish(input, result)).code());
+            assertEquals(rejected ? 1 : 0, sends.get());
+        } finally {
+            allowDeletesOn("finding_publications");
+        }
+        assertEquals(Map.of("branch_permits_cleared", 0L, "publication_attempts_cleared", 0L),
+                recoverPreparingPublication(result.requestId(), UUID.randomUUID()));
+        assertEquals(Map.of("branch_permits_cleared", 1L, "publication_attempts_cleared", 1L),
+                recoverPreparingPublication(result.requestId(), fence.get()));
+    }
+
+    @Test
+    void publicationPolicyInterventionDoesNotKeepAnUnusedFenceAfterCleanup() {
+        var input = input(approveBaseline());
+        var result = provider(Duration.ofSeconds(3), () -> {}).review(input);
+        var publisher = new PublishReviewFindings(authorization, (bundle, review) -> {}, managedPublications(),
+                (request, bundle, findings, guard) -> {
+                    throw new ReviewRequestFailure(ReviewRequestFailure.Code.HUMAN_INTERVENTION_REQUIRED);
+                });
+        assertEquals(ReviewRequestFailure.Code.HUMAN_INTERVENTION_REQUIRED,
+                assertThrows(ReviewRequestFailure.class, () -> publisher.publish(input, result)).code());
+        assertEquals(0, jdbc.queryForObject("SELECT count(*) FROM finding_publications", Integer.class));
+        assertEquals(0, jdbc.queryForObject("SELECT count(*) FROM managed_review_branch_operations", Integer.class));
+    }
+
+    @Test
+    void publicationRejectionEvidenceSurvivesAttemptCleanupWhenBranchReleaseFails() throws Exception {
+        var input = input(approveBaseline());
+        var result = provider(Duration.ofSeconds(3), () -> {}).review(input);
+        var publisher = new PublishReviewFindings(authorization, (bundle, review) -> {}, managedPublications(),
+                (request, bundle, findings, guard) -> {
+                    guard.run();
+                    throw new ReviewRequestFailure(ReviewRequestFailure.Code.REMOTE_REJECTED);
+                });
+        failDeletesOn("managed_review_branch_operations");
+        try {
+            assertEquals(ReviewRequestFailure.Code.HUMAN_INTERVENTION_REQUIRED,
+                    assertThrows(ReviewRequestFailure.class, () -> publisher.publish(input, result)).code());
+            assertEquals(0, jdbc.queryForObject("SELECT count(*) FROM finding_publications", Integer.class));
+            assertTrue(jdbc.queryForObject(
+                    "SELECT publication_rejected_at IS NOT NULL FROM managed_review_branch_operations", Boolean.class));
+        } finally {
+            allowDeletesOn("managed_review_branch_operations");
+        }
+        var fence = jdbc.queryForObject("SELECT fence FROM managed_review_branch_operations", UUID.class);
+        assertEquals(Map.of("branch_permits_cleared", 1L, "publication_attempts_cleared", 0L),
+                recoverPreparingPublication(result.requestId(), fence));
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = FindingPublication.Status.class, names = {"PUBLISHED", "BASE_UNCONFIRMED"})
+    void publicationReplayReportsItsOwnUnreleasedBranchPermit(FindingPublication.Status outcome) throws Exception {
+        var input = input(approveBaseline());
+        var result = provider(Duration.ofSeconds(3), () -> {}).review(input);
+        var sends = new AtomicInteger();
+        var replayStatus = outcome == FindingPublication.Status.PUBLISHED
+                ? FindingPublication.Status.DUPLICATE : outcome;
+        var publisher = new PublishReviewFindings(authorization, (bundle, review) -> {}, managedPublications(),
+                (request, bundle, findings, guard) -> {
+                    guard.run();
+                    sends.incrementAndGet();
+                    return new FindingPublication.Receipt(outcome, 85L);
+                });
+        UUID fence;
+        failDeletesOn("managed_review_branch_operations");
+        try {
+            assertEquals(ReviewRequestFailure.Code.HUMAN_INTERVENTION_REQUIRED,
+                    assertThrows(ReviewRequestFailure.class, () -> publisher.publish(input, result)).code());
+            fence = jdbc.queryForObject("SELECT fence FROM managed_review_branch_operations", UUID.class);
+            assertEquals(new FindingPublication.Receipt(replayStatus, 85L, true), publisher.publish(input, result));
+            assertEquals(fence, jdbc.queryForObject("SELECT fence FROM managed_review_branch_operations", UUID.class));
+        } finally {
+            allowDeletesOn("managed_review_branch_operations");
+        }
+        assertEquals(Map.of("branch_permits_cleared", 0L, "publication_attempts_cleared", 0L),
+                recoverPreparingPublication(result.requestId(), fence));
+        assertEquals(1, jdbc.update("""
+                DELETE FROM managed_review_branch_operations
+                WHERE kind = 'PUBLISH' AND operation_id = ? AND fence = ? AND state = 'IN_FLIGHT'
+                """, result.requestId(), fence));
+        jdbc.update("""
+                INSERT INTO managed_review_branch_operations
+                    (operation_id, fence, kind, repository_id, branch_name, expected_head, state)
+                VALUES (?, ?, 'PUBLISH', ?, 'review/fixture', ?, 'IN_FLIGHT')
+                """, UUID.randomUUID(), UUID.randomUUID(), PR.scope().repositoryId(), HEAD);
+        assertEquals(new FindingPublication.Receipt(replayStatus, 85L), publisher.publish(input, result));
+        assertEquals(1, sends.get());
+    }
+
+    private void failDeletesOn(String table) {
+        jdbc.execute("""
+                CREATE FUNCTION fail_publication_delete() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN RAISE EXCEPTION 'fixture cleanup failure'; END;
+                $$
+                """);
+        jdbc.execute("CREATE TRIGGER fail_publication_delete BEFORE DELETE ON " + table
+                + " FOR EACH ROW EXECUTE FUNCTION fail_publication_delete()");
+    }
+
+    private void allowDeletesOn(String table) {
+        jdbc.execute("DROP TRIGGER fail_publication_delete ON " + table);
+        jdbc.execute("DROP FUNCTION fail_publication_delete()");
     }
 
     @Test

@@ -1,6 +1,7 @@
 package io.github.stevdrey.prrevieworchestrator.adapters.persistence;
 
 import io.github.stevdrey.prrevieworchestrator.domain.DeepReview;
+import io.github.stevdrey.prrevieworchestrator.domain.FindingPublication.CleanupUnconfirmed;
 import io.github.stevdrey.prrevieworchestrator.domain.FindingPublication.Receipt;
 import io.github.stevdrey.prrevieworchestrator.domain.FindingPublication.Status;
 import io.github.stevdrey.prrevieworchestrator.domain.ReviewRequestFailure;
@@ -68,6 +69,8 @@ public final class JdbcFindingPublicationStore implements FindingPublicationStor
             });
             if (previous != null) return previous;
             return send(input, result, authorize, effect);
+        } catch (CleanupUnconfirmed failure) {
+            throw failure;
         } catch (RuntimeException failure) {
             throw ReviewRequestFailure.sanitized(failure);
         }
@@ -76,14 +79,21 @@ public final class JdbcFindingPublicationStore implements FindingPublicationStor
     private Optional<Receipt> findReceipt(DeepReview.Input input, DeepReview.Result result, boolean settledOnly) {
         var scope = input.pr().scope();
         return jdbc.query("""
-                SELECT status, review_id FROM finding_publications
-                WHERE (installation_id, repository_id, pr_number, base_sha, head_sha, provider)
+                SELECT p.status, p.review_id, EXISTS (
+                    SELECT 1 FROM managed_review_branch_operations b
+                    WHERE b.kind = 'PUBLISH' AND b.operation_id = p.request_id
+                      AND b.repository_id = p.repository_id AND b.expected_head = p.head_sha
+                      AND b.state = 'IN_FLIGHT'
+                ) AS branch_held
+                FROM finding_publications p
+                WHERE (p.installation_id, p.repository_id, p.pr_number, p.base_sha, p.head_sha, p.provider)
                     = (?, ?, ?, ?, ?, ?)
-                  AND (NOT ? OR review_id IS NOT NULL)
+                  AND (NOT ? OR p.review_id IS NOT NULL)
                 """, (rs, row) -> switch (rs.getString("status")) {
-                    case "PUBLISHED" -> new Receipt(Status.DUPLICATE, rs.getLong("review_id"));
+                    case "PUBLISHED" -> new Receipt(Status.DUPLICATE, rs.getLong("review_id"), rs.getBoolean("branch_held"));
                     case "HEAD_UNCONFIRMED" -> new Receipt(Status.HEAD_UNCONFIRMED, rs.getLong("review_id"));
-                    case "BASE_UNCONFIRMED" -> new Receipt(Status.BASE_UNCONFIRMED, rs.getLong("review_id"));
+                    case "BASE_UNCONFIRMED" ->
+                            new Receipt(Status.BASE_UNCONFIRMED, rs.getLong("review_id"), rs.getBoolean("branch_held"));
                     default -> throw new ReviewRequestFailure(OUTCOME_UNKNOWN);
                 }, scope.installationId(), scope.repositoryId(), input.pr().number(),
                 input.baseSha(), input.headSha(), result.provider(), settledOnly).stream().findFirst();
@@ -125,19 +135,38 @@ public final class JdbcFindingPublicationStore implements FindingPublicationStor
             });
         } catch (RuntimeException failure) {
             // A definitive remote rejection proves the write did not happen, like a pre-send failure.
-            boolean rejected = failure instanceof ReviewRequestFailure known && known.code() == REMOTE_REJECTED;
+            boolean rejected = permitted.get() && failure instanceof ReviewRequestFailure known
+                    && known.code() == REMOTE_REJECTED;
             if (permitted.get() && !rejected) throw new ReviewRequestFailure(OUTCOME_UNKNOWN);
             // Only this invocation owns the permit. It can release it after a proven unsent outcome.
             try {
+                // Commit the proof independently of cleanup. The branch fence retains it even if
+                // either subsequent deletion fails.
+                if (rejected) recordRejection(result);
                 transactions.executeWithoutResult(status -> {
                     PostgresDeadlines.apply(jdbc, CLAIM_TIMEOUT);
                     jdbc.update("DELETE FROM finding_publications WHERE request_id = ? AND status = 'ATTEMPTED'",
                             result.requestId());
                 });
             } catch (RuntimeException ignored) {
-                // Keep the tombstone when cleanup cannot be confirmed.
+                // The outer gate must retain the exact branch fence if V28 cleanup cannot be confirmed.
+                throw new CleanupUnconfirmed();
             }
             throw failure;
         }
+    }
+
+    private void recordRejection(DeepReview.Result result) {
+        transactions.executeWithoutResult(status -> {
+            PostgresDeadlines.apply(jdbc, CLAIM_TIMEOUT);
+            jdbc.update("""
+                    UPDATE managed_review_branch_operations b SET publication_rejected_at = clock_timestamp()
+                    FROM finding_publications p
+                    WHERE b.kind = 'PUBLISH' AND b.state = 'IN_FLIGHT' AND b.operation_id = ?
+                      AND p.request_id = b.operation_id AND p.repository_id = b.repository_id
+                      AND p.head_sha = b.expected_head AND p.status = 'ATTEMPTED'
+                      AND p.attempted_at >= b.created_at
+                    """, result.requestId());
+        });
     }
 }

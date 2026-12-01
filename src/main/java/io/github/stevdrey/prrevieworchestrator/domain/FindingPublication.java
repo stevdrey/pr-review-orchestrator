@@ -10,7 +10,13 @@ public final class FindingPublication {
 
     /** BASE_UNCONFIRMED: the managed head was re-read after the send, but the base SHA moved. */
     public enum Status { EMPTY, PUBLISHED, HEAD_UNCONFIRMED, BASE_UNCONFIRMED, DUPLICATE }
-    public record Receipt(Status status, Long reviewId) {}
+    public record Receipt(Status status, Long reviewId, boolean branchReleasePending) {
+        public Receipt(Status status, Long reviewId) {
+            this(status, reviewId, false);
+        }
+    }
+    /** Internal handoff to keep the branch fence when publication cleanup could not be confirmed. */
+    public static final class CleanupUnconfirmed extends RuntimeException {}
     public record Item(String id, DeepReview.Finding finding) {}
 
     public static List<Item> validate(DeepReview.Input input, DeepReview.Result result) {
