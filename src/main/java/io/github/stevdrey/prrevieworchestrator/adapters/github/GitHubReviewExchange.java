@@ -12,6 +12,7 @@ import tools.jackson.databind.DeserializationFeature;
 import tools.jackson.databind.json.JsonMapper;
 import tools.jackson.databind.JsonNode;
 
+import static io.github.stevdrey.prrevieworchestrator.domain.ReviewRequestFailure.Code.REMOTE_REJECTED;
 import static io.github.stevdrey.prrevieworchestrator.domain.ReviewRequestFailure.Code.REMOTE_UNAVAILABLE;
 
 /** Bounded, single-request JSON transport for review and managed ref operations. */
@@ -41,9 +42,13 @@ final class GitHubReviewExchange {
         var exchange = http.sendAsync(request.build(), info -> info.statusCode() == 200
                 ? new GitHubInstallationTokens.BoundedBody(RESPONSE_LIMIT)
                 : HttpResponse.BodySubscribers.replacing(""));
+        boolean rejected = false;
         try {
             var response = exchange.get(DEADLINE.toMillis(), TimeUnit.MILLISECONDS);
             if (response.statusCode() == 200) return json.readTree(response.body());
+            // A definitive client error on a write proves GitHub did not apply it.
+            int status = response.statusCode();
+            rejected = body != null && status >= 400 && status < 500 && status != 408;
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
         } catch (Exception ignored) {
@@ -51,6 +56,6 @@ final class GitHubReviewExchange {
         } finally {
             exchange.cancel(true);
         }
-        throw new ReviewRequestFailure(REMOTE_UNAVAILABLE);
+        throw new ReviewRequestFailure(rejected ? REMOTE_REJECTED : REMOTE_UNAVAILABLE);
     }
 }

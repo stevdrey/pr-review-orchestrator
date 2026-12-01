@@ -60,8 +60,16 @@ final class GitHubFindingReviews implements FindingPublicationGateway {
                     .map(DeepReview.Location::path).collect(Collectors.toSet());
             // One bounded page. Missing files or unverifiable patches have no inline coordinates.
             // Encoding happens before the last revision read.
-            var lines = requested.isEmpty() ? Map.<DeepReview.Location, String>of()
-                    : changedLines(transport.exchange(token, path + "/files?per_page=100&page=1", "GET", null), requested);
+            Map<DeepReview.Location, String> lines = Map.of();
+            if (!requested.isEmpty()) {
+                try {
+                    lines = changedLines(transport.exchange(token, path + "/files?per_page=100&page=1", "GET", null),
+                            requested);
+                } catch (ReviewRequestFailure unreadable) {
+                    // Too large, slow or malformed: place every finding in the general body instead.
+                    lines = Map.of();
+                }
+            }
             String body = reviewBody(requestId, input, findings, lines);
             requireCurrent(input, transport.exchange(token, path, "GET", null));
             tokens.requireUsable(scope, token);
@@ -76,11 +84,17 @@ final class GitHubFindingReviews implements FindingPublicationGateway {
                     || !botLogin.equalsIgnoreCase(review.path("user").path("login").asString())) {
                 throw new ReviewRequestFailure(OUTCOME_UNKNOWN);
             }
+            JsonNode after = null;
             try {
-                requireCurrent(input, transport.exchange(token, path, "GET", null));
+                after = transport.exchange(token, path, "GET", null);
+                requireCurrent(input, after);
                 return new Receipt(Status.PUBLISHED, reviewId);
             } catch (ReviewRequestFailure unconfirmed) {
-                return new Receipt(Status.HEAD_UNCONFIRMED, reviewId);
+                // requireCurrent checks identity and the managed ref before SHAs, so STALE_HEAD with the
+                // reviewed head still in place means only the base moved.
+                boolean headConfirmed = unconfirmed.code() == STALE_HEAD && after != null
+                        && input.headSha().equals(after.path("head").path("sha").asString());
+                return new Receipt(headConfirmed ? Status.BASE_UNCONFIRMED : Status.HEAD_UNCONFIRMED, reviewId);
             }
         } finally {
             tokens.revoke(token);

@@ -83,6 +83,7 @@ public final class JdbcFindingPublicationStore implements FindingPublicationStor
                 """, (rs, row) -> switch (rs.getString("status")) {
                     case "PUBLISHED" -> new Receipt(Status.DUPLICATE, rs.getLong("review_id"));
                     case "HEAD_UNCONFIRMED" -> new Receipt(Status.HEAD_UNCONFIRMED, rs.getLong("review_id"));
+                    case "BASE_UNCONFIRMED" -> new Receipt(Status.BASE_UNCONFIRMED, rs.getLong("review_id"));
                     default -> throw new ReviewRequestFailure(OUTCOME_UNKNOWN);
                 }, scope.installationId(), scope.repositoryId(), input.pr().number(),
                 input.baseSha(), input.headSha(), result.provider(), settledOnly).stream().findFirst();
@@ -113,6 +114,7 @@ public final class JdbcFindingPublicationStore implements FindingPublicationStor
                 });
                 if (!permitted.get() || receipt.reviewId() == null || receipt.reviewId() <= 0
                         || receipt.status() != Status.PUBLISHED && receipt.status() != Status.HEAD_UNCONFIRMED
+                            && receipt.status() != Status.BASE_UNCONFIRMED
                         || jdbc.update("""
                         UPDATE finding_publications SET status = ?, review_id = ?
                         WHERE request_id = ? AND status = 'ATTEMPTED'
@@ -122,8 +124,10 @@ public final class JdbcFindingPublicationStore implements FindingPublicationStor
                 return receipt;
             });
         } catch (RuntimeException failure) {
-            if (permitted.get()) throw new ReviewRequestFailure(OUTCOME_UNKNOWN);
-            // Only this invocation owns the permit. It can release it after a proven pre-send failure.
+            // A definitive remote rejection proves the write did not happen, like a pre-send failure.
+            boolean rejected = failure instanceof ReviewRequestFailure known && known.code() == REMOTE_REJECTED;
+            if (permitted.get() && !rejected) throw new ReviewRequestFailure(OUTCOME_UNKNOWN);
+            // Only this invocation owns the permit. It can release it after a proven unsent outcome.
             try {
                 transactions.executeWithoutResult(status -> {
                     PostgresDeadlines.apply(jdbc, CLAIM_TIMEOUT);

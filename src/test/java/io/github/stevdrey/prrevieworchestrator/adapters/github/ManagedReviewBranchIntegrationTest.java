@@ -75,6 +75,8 @@ class ManagedReviewBranchIntegrationTest {
     private volatile boolean loseAdvanceReceipt;
     private volatile boolean dropAdvanceBeforeApplying;
     private volatile boolean protectionActive = true;
+    private volatile boolean rejectAdvance;
+    private volatile String comparison = "ahead";
     private final CountDownLatch reviewArrived = new CountDownLatch(1);
     private volatile CountDownLatch releaseReview = new CountDownLatch(0);
     private HttpServer server;
@@ -123,6 +125,8 @@ class ManagedReviewBranchIntegrationTest {
                     "body", body.path("body").asString(), "user", Map.of("type", "Bot", "login", "publisher[bot]")));
         });
         server.createContext(GET_REF, e -> respond(e, 200, reference()));
+        server.createContext(REPO + "/compare/" + HEAD + "..." + NEXT, e -> respond(e, 200,
+                Map.of("status", comparison, "behind_by", "ahead".equals(comparison) ? 0 : 1)));
         server.createContext(UPDATE_REF, exchange -> {
             if (!"Bearer writer".equals(exchange.getRequestHeaders().getFirst("Authorization"))) {
                 respond(exchange, 403, Map.of());
@@ -135,6 +139,10 @@ class ManagedReviewBranchIntegrationTest {
                 return;
             }
             patches.incrementAndGet();
+            if (rejectAdvance) {
+                respond(exchange, 422, Map.of("message", "Update is not a fast forward"));
+                return;
+            }
             if (dropAdvanceBeforeApplying) {
                 exchange.close();
                 return;
@@ -241,6 +249,45 @@ class ManagedReviewBranchIntegrationTest {
         assertDenied(OUTCOME_UNKNOWN, this::publish);
         assertEquals(1, patches.get());
         assertEquals(HEAD, remoteHead);
+    }
+
+    @Test
+    void definitivelyRejectedAdvanceReleasesThePermit() {
+        rejectAdvance = true;
+        assertDenied(REMOTE_REJECTED, () -> advance().advance(command()));
+        assertEquals(0, jdbc.queryForObject("SELECT count(*) FROM managed_review_branch_operations", Integer.class));
+        assertEquals(HEAD, remoteHead);
+        rejectAdvance = false;
+        assertTrue(advance().advance(command()));
+        assertEquals(NEXT, remoteHead);
+        assertEquals(2, patches.get());
+    }
+
+    @Test
+    void divergedAdvanceIsDeniedBeforeTheUpdate() {
+        comparison = "diverged";
+        assertDenied(POLICY_DENIED, () -> advance().advance(command()));
+        assertEquals(0, patches.get());
+        assertEquals(0, jdbc.queryForObject("SELECT count(*) FROM managed_review_branch_operations", Integer.class));
+    }
+
+    @Test
+    void failedPermitReleaseAfterAPublicationRequiresIntervention() {
+        var pr = new PullRequestId(PUBLISHER, 7);
+        var input = new DeepReview.Input(pr, BASE, HEAD, 2, 1, 17, List.of(
+                new DeepReview.DiffLine(new DeepReview.Location("src/Test.java", DeepReview.Side.RIGHT, 1),
+                        DeepReview.Change.ADDED, "incorrect value")), "");
+        var id = UUID.randomUUID();
+        var result = new DeepReview.Result(id, pr, BASE, HEAD, 2, 1, "openai", "fixture", "response",
+                DeepReview.Status.COMPLETED, List.of(new DeepReview.Finding(Severity.HIGH, null, "Correct the value",
+                        "incorrect value")));
+        assertDenied(HUMAN_INTERVENTION_REQUIRED, () -> gate().publish(BRANCH, id, HEAD, send -> {
+            var receipt = publisher.publish(id, input, FindingPublication.validate(input, result), send);
+            jdbc.update("UPDATE managed_review_branch_operations SET fence = gen_random_uuid()"); // Release cannot match.
+            return receipt;
+        }, receipt -> receipt.status() == FindingPublication.Status.PUBLISHED));
+        assertEquals(1, posts.get());
+        assertHeld("PUBLISH");
     }
 
     @Test

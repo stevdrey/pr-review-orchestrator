@@ -67,6 +67,10 @@ class GitHubFindingReviewsTest {
     private volatile String headAtCreation;
     private volatile boolean lostReceipt;
     private volatile String patch = PATCH;
+    private volatile String remoteBase = BASE;
+    private volatile boolean changeBaseDuringCreate;
+    private volatile boolean rejectReview;
+    private volatile int filesStatus = 200;
     private volatile JsonNode payload;
     private volatile JsonNode tokenRequest;
     private HttpServer server;
@@ -93,11 +97,11 @@ class GitHubFindingReviewsTest {
         server.createContext(ROUTE, exchange -> {
             boolean stale = reads.incrementAndGet() >= staleAt;
             respond(exchange, 200, Map.of("number", 7, "state", "open", "draft", false, "locked", false,
-                    "base", Map.of("sha", stale && changeBase ? NEXT : BASE, "repo", Map.of("id", 1001)),
+                    "base", Map.of("sha", stale && changeBase ? NEXT : remoteBase, "repo", Map.of("id", 1001)),
                     "head", Map.of("sha", stale && !changeBase ? NEXT : remoteHead,
                             "ref", BRANCH.name(), "repo", Map.of("id", BRANCH.repositoryId()))));
         });
-        server.createContext(ROUTE + "/files", exchange -> respond(exchange, 200,
+        server.createContext(ROUTE + "/files", exchange -> respond(exchange, filesStatus,
                 List.of(Map.of("filename", PATH, "additions", 1, "deletions", 1, "patch", patch))));
         server.createContext(ROUTE + "/reviews", exchange -> {
             if ("POST".equals(exchange.getRequestMethod())) posts.incrementAndGet();
@@ -106,7 +110,12 @@ class GitHubFindingReviewsTest {
                 exchange.close();
                 return;
             }
+            if (rejectReview) {
+                respond(exchange, 422, Map.of("message", "Unprocessable"));
+                return;
+            }
             if (advanceHeadDuringCreate) remoteHead = NEXT;
+            if (changeBaseDuringCreate) remoteBase = NEXT;
             headAtCreation = remoteHead;
             respond(exchange, 200, Map.of("id", 85, "state", "COMMENTED", "commit_id", payload.path("commit_id").asString(),
                     "body", payload.path("body").asString(), "user", Map.of("type", "Bot", "login", "fixture[bot]")));
@@ -192,6 +201,38 @@ class GitHubFindingReviewsTest {
         assertEquals(NEXT, headAtCreation);
         assertEquals(HEAD, payload.path("commit_id").asString());
         assertEquals(3, reads.get());
+        assertEquals(1, posts.get());
+    }
+
+    @Test
+    void reportsBaseOnlyMovementAfterCreateSeparately() {
+        changeBaseDuringCreate = true;
+        var input = input();
+        var receipt = publisher.publish(REQUEST, input, items(input, findings(input)), guards::incrementAndGet);
+        assertEquals(new FindingPublication.Receipt(FindingPublication.Status.BASE_UNCONFIRMED, 85L), receipt);
+        assertEquals(1, posts.get());
+    }
+
+    @Test
+    void reportsADefinitiveRejectionWithoutRetrying() {
+        rejectReview = true;
+        var input = input();
+        var failure = assertThrows(ReviewRequestFailure.class,
+                () -> publisher.publish(REQUEST, input, items(input, findings(input)), guards::incrementAndGet));
+        assertEquals(ReviewRequestFailure.Code.REMOTE_REJECTED, failure.code());
+        assertEquals(1, guards.get());
+        assertEquals(1, posts.get());
+        assertEquals(1, revokes.get());
+    }
+
+    @Test
+    void unreadableFilesPageFallsBackToGeneralFeedback() {
+        filesStatus = 500;
+        var input = input();
+        var receipt = publisher.publish(REQUEST, input, items(input, findings(input)), guards::incrementAndGet);
+        assertEquals(FindingPublication.Status.PUBLISHED, receipt.status());
+        assertEquals(0, payload.path("comments").size());
+        assertTrue(payload.path("body").asString().contains("no verified changed-line anchor"));
         assertEquals(1, posts.get());
     }
 

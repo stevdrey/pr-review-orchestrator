@@ -186,7 +186,7 @@ class OpenAiDeepReviewIntegrationTest {
     }
 
     @ParameterizedTest
-    @EnumSource(value = FindingPublication.Status.class, names = {"PUBLISHED", "HEAD_UNCONFIRMED"})
+    @EnumSource(value = FindingPublication.Status.class, names = {"PUBLISHED", "HEAD_UNCONFIRMED", "BASE_UNCONFIRMED"})
     void publicationReceiptsSurviveStoreRecreationAndConcurrentReplay(FindingPublication.Status status) throws Exception {
         var input = input(approveBaseline());
         var result = provider(Duration.ofSeconds(3), () -> {}).review(input);
@@ -218,7 +218,7 @@ class OpenAiDeepReviewIntegrationTest {
             release.countDown();
             assertEquals(new FindingPublication.Receipt(status, 85L), first.get(5, TimeUnit.SECONDS));
             var replayStatus = status == FindingPublication.Status.PUBLISHED
-                    ? FindingPublication.Status.DUPLICATE : FindingPublication.Status.HEAD_UNCONFIRMED;
+                    ? FindingPublication.Status.DUPLICATE : status;
             assertEquals(new FindingPublication.Receipt(replayStatus, 85L),
                     replay.get(5, TimeUnit.SECONDS));
         }
@@ -296,6 +296,31 @@ class OpenAiDeepReviewIntegrationTest {
         var fence = jdbc.queryForObject("SELECT fence FROM managed_review_branch_operations", UUID.class);
         assertEquals(Map.of("branch_permits_cleared", 0L, "publication_attempts_cleared", 0L),
                 recoverPreparingPublication(result.requestId(), fence));
+    }
+
+    @Test
+    void publicationReleasesBaseUnconfirmedAndDefinitivelyRejectedPermits() {
+        var input = input(approveBaseline());
+        var result = provider(Duration.ofSeconds(3), () -> {}).review(input);
+        var sends = new AtomicInteger();
+        var rejecting = new PublishReviewFindings(authorization, (bundle, review) -> {}, managedPublications(),
+                (request, bundle, findings, guard) -> {
+                    guard.run();
+                    sends.incrementAndGet();
+                    throw new ReviewRequestFailure(ReviewRequestFailure.Code.REMOTE_REJECTED);
+                });
+        assertEquals(ReviewRequestFailure.Code.REMOTE_REJECTED,
+                assertThrows(ReviewRequestFailure.class, () -> rejecting.publish(input, result)).code());
+        assertEquals(0, jdbc.queryForObject("SELECT count(*) FROM finding_publications", Integer.class));
+        assertEquals(0, jdbc.queryForObject("SELECT count(*) FROM managed_review_branch_operations", Integer.class));
+
+        var receipt = new FindingPublication.Receipt(FindingPublication.Status.BASE_UNCONFIRMED, 87L);
+        var retry = new PublishReviewFindings(authorization, (bundle, review) -> {}, managedPublications(),
+                (request, bundle, findings, guard) -> { guard.run(); sends.incrementAndGet(); return receipt; });
+        assertEquals(receipt, retry.publish(input, result));
+        assertEquals(2, sends.get());
+        assertEquals("BASE_UNCONFIRMED", jdbc.queryForObject("SELECT status FROM finding_publications", String.class));
+        assertEquals(0, jdbc.queryForObject("SELECT count(*) FROM managed_review_branch_operations", Integer.class));
     }
 
     @Test

@@ -69,10 +69,11 @@ public final class JdbcManagedBranchGate implements ManagedBranchGate {
         if (TransactionSynchronizationManager.isActualTransactionActive()) throw new ReviewRequestFailure(POLICY_DENIED);
         var entered = new AtomicBoolean();
         boolean acquired = false;
+        T result;
         try {
             if (!transaction(() -> claim(permit))) return duplicate;
             acquired = true;
-            T result = operation.apply(() -> {
+            result = operation.apply(() -> {
                 if (!entered.compareAndSet(false, true)) throw new ReviewRequestFailure(OUTCOME_UNKNOWN);
                 transaction(() -> {
                     changed(jdbc.update("""
@@ -83,15 +84,27 @@ public final class JdbcManagedBranchGate implements ManagedBranchGate {
                 });
             });
             if (permit.next() != null && !entered.get()) throw new ReviewRequestFailure(OUTCOME_UNKNOWN);
-            if (!entered.get() || terminal.test(result)) finish(permit, entered.get());
-            return result;
         } catch (RuntimeException failure) {
             if (acquired && !entered.get()) {
                 try { finish(permit, false); } catch (RuntimeException ignored) { /* Preserve the permit. */ }
             }
+            if (entered.get() && failure instanceof ReviewRequestFailure known && known.code() == REMOTE_REJECTED) {
+                // GitHub definitively refused the write, so nothing changed remotely. Release the exact permit.
+                try { release(permit, "IN_FLIGHT"); } catch (RuntimeException ignored) { /* Preserve the permit. */ }
+                throw new ReviewRequestFailure(REMOTE_REJECTED);
+            }
             if (entered.get()) throw new ReviewRequestFailure(OUTCOME_UNKNOWN);
             throw ReviewRequestFailure.sanitized(failure);
         }
+        if (!entered.get() || terminal.test(result)) {
+            try {
+                finish(permit, entered.get());
+            } catch (RuntimeException release) {
+                // A publication may already be settled. Do not let a receipt lookup hide the held permit.
+                throw new ReviewRequestFailure(permit.next() == null ? HUMAN_INTERVENTION_REQUIRED : OUTCOME_UNKNOWN);
+            }
+        }
+        return result;
     }
 
     private boolean claim(Permit permit) {
@@ -132,13 +145,24 @@ public final class JdbcManagedBranchGate implements ManagedBranchGate {
                         WHERE kind = ? AND operation_id = ? AND fence = ? AND state = 'IN_FLIGHT'
                         """, permit.kind(), permit.id(), permit.fence()));
             } else {
-                changed(jdbc.update("""
-                        DELETE FROM managed_review_branch_operations
-                        WHERE kind = ? AND operation_id = ? AND fence = ? AND state = ?
-                        """, permit.kind(), permit.id(), permit.fence(), sent ? "IN_FLIGHT" : "PREPARING"));
+                delete(permit, sent ? "IN_FLIGHT" : "PREPARING");
             }
             return null;
         });
+    }
+
+    private void release(Permit permit, String state) {
+        transaction(() -> {
+            delete(permit, state);
+            return null;
+        });
+    }
+
+    private void delete(Permit permit, String state) {
+        changed(jdbc.update("""
+                DELETE FROM managed_review_branch_operations
+                WHERE kind = ? AND operation_id = ? AND fence = ? AND state = ?
+                """, permit.kind(), permit.id(), permit.fence(), state));
     }
 
     private void changed(int count) {

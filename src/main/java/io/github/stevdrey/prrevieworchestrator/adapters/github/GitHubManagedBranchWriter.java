@@ -37,6 +37,13 @@ final class GitHubManagedBranchWriter {
             String updatePath = "repos/" + token.repository() + "/git/refs/heads/" + branch.name();
             var current = transport.exchange(token, path, "GET", null);
             if (!matches(current, command.expectedHead())) throw new ReviewRequestFailure(STALE_HEAD);
+            // Only send a fast-forward GitHub can apply; a diverged target would be rejected after the send.
+            var comparison = transport.exchange(token, "repos/" + token.repository() + "/compare/"
+                    + command.expectedHead() + "..." + command.nextHead() + "?per_page=1", "GET", null);
+            if (!"ahead".equals(comparison.path("status").asString())
+                    || !comparison.path("behind_by").isIntegralNumber() || comparison.path("behind_by").longValue() != 0) {
+                throw new ReviewRequestFailure(POLICY_DENIED);
+            }
             String payload = json.writeValueAsString(Map.of("sha", command.nextHead(), "force", false));
             tokens.requireUsable(scope, token);
             if (!token.expiresAt().isAfter(clock.instant().plus(GitHubReviewExchange.DEADLINE))) {

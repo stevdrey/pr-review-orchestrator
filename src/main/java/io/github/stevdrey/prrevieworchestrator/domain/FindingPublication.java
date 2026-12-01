@@ -8,7 +8,8 @@ import java.util.TreeMap;
 public final class FindingPublication {
     private FindingPublication() {}
 
-    public enum Status { EMPTY, PUBLISHED, HEAD_UNCONFIRMED, DUPLICATE }
+    /** BASE_UNCONFIRMED: the managed head was re-read after the send, but the base SHA moved. */
+    public enum Status { EMPTY, PUBLISHED, HEAD_UNCONFIRMED, BASE_UNCONFIRMED, DUPLICATE }
     public record Receipt(Status status, Long reviewId) {}
     public record Item(String id, DeepReview.Finding finding) {}
 
