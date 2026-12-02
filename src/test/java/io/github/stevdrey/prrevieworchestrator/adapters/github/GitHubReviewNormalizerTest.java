@@ -9,6 +9,7 @@ import java.time.Instant;
 import java.util.*;
 import org.junit.jupiter.api.Test;
 import tools.jackson.databind.json.JsonMapper;
+import tools.jackson.databind.node.ObjectNode;
 
 class GitHubReviewNormalizerTest {
     static final String HEAD = "a".repeat(40);
@@ -122,6 +123,31 @@ class GitHubReviewNormalizerTest {
         for (String id : List.of("I2", "I3", "I4")) {
             assertEquals(Feedback.NEEDS_HUMAN, source(snapshot, id).feedback());
         }
+    }
+
+    @Test
+    void onlyAnAuthenticatedInlineOnlyReviewHeaderIsExcludedFromGeneralFeedback() throws Exception {
+        var fixtures = JsonMapper.builder().build();
+        var root = fixtures.readTree(fixture());
+        var review = (ObjectNode) root.path("data").path("repository")
+                .path("pullRequest").path("reviews").path("nodes").get(0);
+        String header = GitHubFindingReviews.reviewHeader(HEAD);
+        review.put("body", header);
+        review.put("state", "COMMENTED");
+        var author = review.putObject("author").put("login", "app").put("__typename", "Bot");
+        var configured = new GitHubReviewNormalizer("app[bot]");
+        var inline = configured.normalize(UUID.randomUUID(), UUID.randomUUID(), PR, HEAD, Instant.now(),
+                fixtures.writeValueAsBytes(root));
+        assertEquals(Feedback.NONE, source(inline, "R1").feedback());
+        assertTrue(source(inline, "C1").candidate());
+
+        author.put("__typename", "User");
+        assertEquals(Feedback.NEEDS_HUMAN, source(configured.normalize(UUID.randomUUID(), UUID.randomUUID(), PR,
+                HEAD, Instant.now(), fixtures.writeValueAsBytes(root)), "R1").feedback());
+        author.put("__typename", "Bot");
+        review.put("body", header + "\n\nActual finding");
+        assertEquals(Feedback.NEEDS_HUMAN, source(configured.normalize(UUID.randomUUID(), UUID.randomUUID(), PR,
+                HEAD, Instant.now(), fixtures.writeValueAsBytes(root)), "R1").feedback());
     }
 
     @Test

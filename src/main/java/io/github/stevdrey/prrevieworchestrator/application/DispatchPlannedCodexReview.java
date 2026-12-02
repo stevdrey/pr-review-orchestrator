@@ -69,7 +69,7 @@ public final class DispatchPlannedCodexReview {
             // Transient codes leave the permit RESERVED in the store, so a bounded retry can still send it.
             return switch (failure.code()) {
                 case STALE_HEAD, ACTOR_DENIED -> Outcome.CANCELLED;
-                case POLICY_DENIED, LIMIT_REACHED, HUMAN_INTERVENTION_REQUIRED -> Outcome.POLICY_DENIED;
+                case POLICY_DENIED, LIMIT_REACHED, HUMAN_INTERVENTION_REQUIRED, REMOTE_REJECTED -> Outcome.POLICY_DENIED;
                 case BUDGET_EXHAUSTED -> Outcome.BUDGET_EXHAUSTED;
                 case QUIET_HOURS -> Outcome.DEFERRED;
                 case REMOTE_UNAVAILABLE, PR_NOT_READY, CAPABILITY_UNVERIFIED ->

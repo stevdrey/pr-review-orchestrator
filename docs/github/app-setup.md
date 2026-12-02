@@ -22,7 +22,7 @@ Configure these repository permissions for the read-only integration contract; g
 
 Every issued token requests **one repository ID** and **only one operation's permission plus metadata**. The client accepts only the predefined operation scopes. Do not grant Contents, Administration, Workflows write, Checks write, organization membership, email access, secrets, deployments or merge authority. PR diffs do not require cloning repository contents in this increment.
 
-For [author notifications](../development/author-notifications.md), the operator must approve upgrading the App to **Pull requests: write**. This permits PR conversation comments using an action-specific installation token scoped to one repository. Keep the read-only registration for deployments without notifications.
+For [author notifications](../development/author-notifications.md), the operator must approve upgrading the App to **Pull requests: write**. This permits PR conversation comments using an action-specific installation token scoped to one repository. The same permission enables [opt-in finding publication](../development/finding-publication.md) with separate content approval. Keep the read-only registration when both write features are disabled.
 
 ## Event subscription contract (activate only with verified ingress)
 

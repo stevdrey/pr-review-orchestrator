@@ -33,11 +33,11 @@ repository(owner: $owner, name: $name) {
     number headRefOid
     comments(first: 100) {
       pageInfo { hasNextPage }
-      nodes { id body updatedAt author { login } }
+      nodes { id body updatedAt author { __typename login } }
     }
     reviews(first: 100) {
       pageInfo { hasNextPage }
-      nodes { id state body updatedAt author { login } commit { oid } }
+      nodes { id state body updatedAt author { __typename login } commit { oid } }
     }
     reviewThreads(first: 100) {
       pageInfo { hasNextPage }

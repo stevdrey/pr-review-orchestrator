@@ -23,7 +23,7 @@ import tools.jackson.databind.json.JsonMapper;
 
 /** No cache, retry, redirect, caller-supplied host, or user-token fallback. */
 public final class GitHubInstallationTokens {
-    private static final Map<String, String> NOTIFICATION_PERMISSIONS =
+    private static final Map<String, String> PULL_REQUEST_WRITE_PERMISSIONS =
             Map.of("metadata", "read", "pull_requests", "write");
     private static final URI API = URI.create("https://api.github.com/");
     private static final Duration DEADLINE = Duration.ofSeconds(10);
@@ -64,7 +64,19 @@ public final class GitHubInstallationTokens {
     }
 
     InstallationToken issueForAuthorNotification(RepositoryScope scope) {
-        return issue(scope, NOTIFICATION_PERMISSIONS, true);
+        return issue(scope, PULL_REQUEST_WRITE_PERMISSIONS, true);
+    }
+
+    InstallationToken issueForFindingPublication(RepositoryScope scope) {
+        return issue(scope, PULL_REQUEST_WRITE_PERMISSIONS, true);
+    }
+
+    InstallationToken issueForManagedBranch(RepositoryScope scope) {
+        return issue(scope, Map.of("metadata", "read", "contents", "write"), true);
+    }
+
+    InstallationToken issueForManagedBranchRead(RepositoryScope scope) {
+        return issue(scope, GitHubReadOperation.CONTENTS.permissions(), true);
     }
 
     private InstallationToken issue(RepositoryScope scope, Map<String, String> requested, boolean requireRepositoryName) {

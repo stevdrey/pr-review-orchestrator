@@ -1,0 +1,56 @@
+{
+  "repository": "stevdrey/pr-review-orchestrator-33-public-pilot",
+  "captured_on": "2026-11-30",
+  "ruleset": {
+    "bypass_actors": [
+      {
+        "actor_id": 5988631,
+        "actor_type": "Integration",
+        "bypass_mode": "always"
+      }
+    ],
+    "enforcement": "active",
+    "id": 28376619,
+    "ref_names": {
+      "exclude": [],
+      "include": [
+        "refs/heads/review/issue-33"
+      ]
+    },
+    "rules": [
+      "creation",
+      "update",
+      "deletion"
+    ],
+    "target": "branch"
+  },
+  "pull_request": {
+    "base_sha": "27f5dfbe23c3f7f455616a4ce7bad1ed943a9227",
+    "head_ref": "review/issue-33",
+    "head_sha": "93d2dc718a6661aa7ecfc44e094f49dbc40d829a",
+    "number": 1,
+    "state": "open"
+  },
+  "reviews": [
+    {
+      "author": "stevdrey-issue33-review-publisher[bot]",
+      "commit_id": "93d2dc718a6661aa7ecfc44e094f49dbc40d829a",
+      "general_finding_id": "038b3f6acf51922332e55e3693330e3fb1374ae54eafe4c54459c8aa2eddf66f",
+      "has_general_feedback": true,
+      "id": 6108958630,
+      "request_id": "bb596e28-b587-4b21-ab7b-a90add3a893c",
+      "state": "COMMENTED"
+    }
+  ],
+  "inline_comments": [
+    {
+      "commit_id": "93d2dc718a6661aa7ecfc44e094f49dbc40d829a",
+      "finding_id": "d4bad803c08d1ba1707e49b57a0e94918313a73cdcdce5ef5f53d0517652d381",
+      "id": 4736618310,
+      "line": 1,
+      "path": "fixture/review.txt",
+      "pull_request_review_id": 6108958630,
+      "side": "RIGHT"
+    }
+  ]
+}
