@@ -1260,6 +1260,27 @@ class OpenAiDeepReviewIntegrationTest {
         assertFalse(submitted.get().contains("synthetic"));
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"'''", "\"\"\""})
+    void masksTripleQuotedCredentialsInGuidanceAndTheDiff(String delimiter) {
+        var original = input(approveBaseline());
+        String assignment = "password = " + delimiter;
+        guidanceFiles = Map.of("AGENTS.md", String.join("\n", "```python", assignment,
+                "syntheticGuidanceValue", delimiter, "```"));
+        String path = "config/credentials.py";
+        var diff = List.of(original.diff().getFirst(), addedLine(path, 1, assignment),
+                addedLine(path, 2, "syntheticDiffValue"), addedLine(path, 3, delimiter));
+        var input = new DeepReview.Input(PR, BASE, HEAD, original.expectedVersion(), 0, 1, diff, "");
+
+        assertEquals(COMPLETED, provider(Duration.ofSeconds(3), () -> {}).review(input).status());
+        var sent = JSON.readTree(JSON.readTree(submitted.get()).path("input").asString());
+        assertEquals("[REDACTED]", sent.path("repository_guidance").path(0).path("text").asString());
+        for (int i = 1; i < diff.size(); i++) {
+            assertEquals("[REDACTED]", sent.path("diff").get(i).path("text").asString());
+        }
+        assertFalse(submitted.get().contains("synthetic"));
+    }
+
     @Test
     void guidanceRequiresExplicitApprovalAtAdmissionAndUnderTheSendFence() {
         guidanceFiles = Map.of("AGENTS.md", "Review arithmetic.");

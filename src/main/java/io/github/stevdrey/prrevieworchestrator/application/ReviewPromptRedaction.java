@@ -200,7 +200,9 @@ public final class ReviewPromptRedaction {
                 previous = i;
                 continue;
             }
-            if (sensitive && line.startsWith("\"\"\"", i)) return true;
+            // YAML uses doubled apostrophes inside a single-quoted scalar.
+            if (sensitive && (line.startsWith("\"\"\"", i)
+                    || syntax == QuoteSyntax.OTHER && line.startsWith("'''", i))) return true;
 
             int end = closingQuote(line, i + 1, character, syntax == QuoteSyntax.YAML && character == '\'');
             if (end < 0) return sensitive;

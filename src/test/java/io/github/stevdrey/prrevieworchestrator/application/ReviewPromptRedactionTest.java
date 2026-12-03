@@ -54,6 +54,7 @@ class ReviewPromptRedactionTest {
         "password =\n    syntheticFixture();",
         "password = first fixture fragment\n    synthetic second fragment",
         "String password = \"\"\"\n    syntheticFixture0123456789\n    \"\"\";",
+        "password = '''\nsyntheticFixture0123456789\n'''",
         "String password =\n    String.valueOf(\"syntheticFixture0123456789\");",
         "String password =\n    \"syntheticFixture0123456789\";"
     })
@@ -66,6 +67,7 @@ class ReviewPromptRedactionTest {
     @ValueSource(strings = {
         "credentials: {token: \"first\", password: \"second\"}",
         "credentials: {token: 'a ''quote''', password: 'second'}",
+        "credentials: {password: '''closed'''}",
         "credentials: {token: 'literal backslash\\', password: \"second\"}",
         "credentials: {token: 'password: \"inside the first value', password: \"second\"}",
         "credentials: {note: \"Example password: 'placeholder\", token: 'closed'}",
