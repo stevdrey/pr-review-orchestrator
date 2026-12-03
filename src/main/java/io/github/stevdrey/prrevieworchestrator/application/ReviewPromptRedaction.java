@@ -25,8 +25,6 @@ public final class ReviewPromptRedaction {
     private static final String SOURCE_TRIPLE_LITERAL = PYTHON_STRING_PREFIX + "?" + TRIPLE_DELIMITER;
     private static final Pattern SOURCE_TRIPLE_VALUE = Pattern.compile("(?i)" + SOURCE_TRIPLE_LITERAL);
     private static final Pattern SOURCE_TRIPLE_ASSIGNMENT = Pattern.compile("(?i)" + ASSIGNMENT + SOURCE_TRIPLE_LITERAL);
-    private static final Pattern SOURCE_QUOTED_START = Pattern.compile(
-            "(?i)" + ASSIGNMENT + "(?:" + PYTHON_STRING_PREFIX + "(?=" + TRIPLE_DELIMITER + "))?([\"'`])");
     private static final Pattern TEMPLATE_START = Pattern.compile("(?i)" + ASSIGNMENT + "(`)");
     private static final Pattern SECRET_LINE = Pattern.compile(
             "(?i)(?<![a-z0-9])(?:gh[pousr]_[a-z0-9]{12,}|github_pat_[a-z0-9_]{12,}|sk-[a-z0-9_-]{16,}|"
@@ -51,6 +49,11 @@ public final class ReviewPromptRedaction {
             "(?i)^[ \\t]*(?:export[ \\t]+|-[ \\t]+)?[\"']?" + ASSIGNMENT + "(\\S.*)");
     private static final String IDENTIFIER = "[a-zA-Z_$][a-zA-Z0-9_$]*";
     private static final String REFERENCE = IDENTIFIER + "(?:\\." + IDENTIFIER + ")*";
+    private static final String CALL_PREFIX = "(?:new[ \\t]+)?" + REFERENCE + "[ \\t]*(?=\\()";
+    private static final Pattern SOURCE_CREDENTIAL_START = Pattern.compile("(?i)" + ASSIGNMENT
+            + "(?:" + PYTHON_STRING_PREFIX + "(?=" + TRIPLE_DELIMITER + ")|" + CALL_PREFIX + ")?([\"'`(])");
+    private static final Pattern JAVASCRIPT_CREDENTIAL_START = Pattern.compile(
+            "(?i)" + ASSIGNMENT + "(?:" + CALL_PREFIX + ")?([\"'`(])");
     private static final String EXPRESSION = REFERENCE + "(?:\\([ \\t]*(?:" + REFERENCE
             + "(?:[ \\t]*,[ \\t]*" + REFERENCE + ")*)?[ \\t]*\\))?";
     private static final Pattern SOURCE_STATEMENT = Pattern.compile(EXPRESSION + "[ \\t]*;[ \\t]*(?://.*)?");
@@ -146,8 +149,9 @@ public final class ReviewPromptRedaction {
         var syntax = quoteSyntax(line, kind);
         var credentialStart = switch (syntax) {
             case YAML -> YAML_CREDENTIAL_START;
-            case SOURCE -> SOURCE_QUOTED_START;
-            case JAVASCRIPT, OTHER -> QUOTED_START;
+            case SOURCE -> SOURCE_CREDENTIAL_START;
+            case JAVASCRIPT -> JAVASCRIPT_CREDENTIAL_START;
+            case OTHER -> QUOTED_START;
         };
         if (hasMultilineCredential(line, syntax, credentialStart)) return true;
         if (kind != TextKind.UNSPECIFIED || syntax != QuoteSyntax.YAML) return false;
@@ -211,8 +215,8 @@ public final class ReviewPromptRedaction {
             while (hasAssignment && assignments.start(1) < i) hasAssignment = assignments.find();
             boolean sensitive = hasAssignment && assignments.start(1) == i;
             if (!isQuote(character)) {
-                // A YAML anchor or tag can introduce a value on a later line.
-                if (sensitive && startsValueToken(line, i, previous, syntax)) return true;
+                if (sensitive && (character == '(' ? mayContinueSourceExpression(line, i, syntax)
+                        : startsValueToken(line, i, previous, syntax))) return true;
                 previous = i;
                 continue;
             }
@@ -228,7 +232,7 @@ public final class ReviewPromptRedaction {
             if (end < 0) return sensitive;
             if (sensitive && (syntax == QuoteSyntax.SOURCE || syntax == QuoteSyntax.JAVASCRIPT)
                     && (delimiter.length() == 3 ? mayContinueAfterTripleLiteral(line, end + 1)
-                            : mayContinueAfterOrdinaryLiteral(line, end + 1, syntax))) return true;
+                            : mayContinueSourceExpression(line, end + 1, syntax))) return true;
             previous = end;
             i = end;
         }
@@ -254,7 +258,7 @@ public final class ReviewPromptRedaction {
         return !suffix.isEmpty() && "#;,)]}".indexOf(suffix.charAt(0)) < 0;
     }
 
-    private boolean mayContinueAfterOrdinaryLiteral(String line, int offset, QuoteSyntax syntax) {
+    private boolean mayContinueSourceExpression(String line, int offset, QuoteSyntax syntax) {
         boolean pendingOperand = false;
         int groupDepth = 0;
         for (int i = offset; i < line.length(); i++) {

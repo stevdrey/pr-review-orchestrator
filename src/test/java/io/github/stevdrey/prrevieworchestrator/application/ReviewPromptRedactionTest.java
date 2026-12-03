@@ -67,7 +67,12 @@ class ReviewPromptRedactionTest {
         "String password = \"head\" + \"middle\" + /* fixture */\n\"syntheticContinuation\";",
         "String password = \"head\" + suffix() +\n\"syntheticContinuation\";",
         "String password = \"head\" + (\n\"syntheticContinuation\");",
-        "const password = '' + // fixture\n'syntheticContinuation';"
+        "const password = '' + // fixture\n'syntheticContinuation';",
+        "String password = String.valueOf(\n\"syntheticCallArgument\");",
+        "String password = String.valueOf(normalize(\n\"syntheticCallArgument\"));",
+        "String password = new String(\n\"syntheticCallArgument\");",
+        "String password = (\n\"syntheticCallArgument\");",
+        "const settings = { password: decode(/* not a closer: ) */\n'syntheticCallArgument') };"
     })
     void masksNamedCredentialValues(String text) {
         assertTrue(redaction.containsSecret(text));
@@ -79,6 +84,7 @@ class ReviewPromptRedactionTest {
         "credentials: {token: \"first\", password: \"second\"}",
         "credentials: {token: 'a ''quote''', password: 'second'}",
         "credentials: {password: '''closed'''}",
+        "password: string.valueOf(",
         "password = '''closed'''",
         "password = ''''''",
         "password = \"\"\"closed\"\"\" # fixture",
@@ -117,6 +123,9 @@ class ReviewPromptRedactionTest {
         "const options = { token: tokenProvider.get() };",
         "const options = { quoteMatcher: /['\"]/, token: tokenProvider.get() };",
         "return { password: credential.password() };",
+        "String password = String.valueOf(runtimePassword);",
+        "String description = \"password = String.valueOf(\";\nReview arithmetic.",
+        "String message = String.valueOf(\n\"Review arithmetic.\");",
         "token==expected"
     })
     void preservesCodeThatRefersToCredentials(String text) {
