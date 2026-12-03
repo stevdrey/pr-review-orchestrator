@@ -20,6 +20,7 @@ public final class ReviewPromptRedaction {
     private static final Pattern BARE_SPLIT_START = Pattern.compile(
             "(?i)^[ \\t]*(?:export[ \\t]+)?[\"']?" + SPLIT_ASSIGNMENT);
     private static final Pattern QUOTED_START = Pattern.compile("(?i)" + ASSIGNMENT + "([\"'`])");
+    private static final Pattern TEMPLATE_START = Pattern.compile("(?i)" + ASSIGNMENT + "(`)");
     private static final Pattern SECRET_LINE = Pattern.compile(
             "(?i)(?<![a-z0-9])(?:gh[pousr]_[a-z0-9]{12,}|github_pat_[a-z0-9_]{12,}|sk-[a-z0-9_-]{16,}|"
             + "(?:AKIA|ASIA)[A-Z0-9]{16}|xox[baprs]-[a-z0-9-]{12,})|"
@@ -29,11 +30,14 @@ public final class ReviewPromptRedaction {
             "^[ \\t]*(?:-[ \\t]+)?(?:[^\\s:#{}\\[\\]][^:#{}\\[\\]]*:[ \\t]*)?[{\\[]");
     private static final String YAML_KEY = "(?:[a-zA-Z0-9_.-]+|'(?:[^']++|'')*+'|\"(?:[^\"\\\\]++|\\\\.)*+\")";
     private static final Pattern YAML_MAPPING = Pattern.compile("^[ \\t]*(?:-[ \\t]+)?" + YAML_KEY + "[ \\t]*:[ \\t]+");
-    private static final String YAML_NODE_PROPERTY = "(?:(?:!<[^>]+>|[!&][^\\s,{}\\[\\]]*)[ \\t]+)";
+    private static final String YAML_NODE_PROPERTY = "(?:!<[^>]+>|[!&][^\\s,{}\\[\\]]*)";
+    private static final String YAML_SPACED_PROPERTY = "(?:" + YAML_NODE_PROPERTY + "[ \\t]+)";
+    private static final String YAML_DEFERRED_PROPERTIES = YAML_NODE_PROPERTY
+            + "(?:[ \\t]+" + YAML_NODE_PROPERTY + ")*+(?:[ \\t]+(?:#.*)?)?$";
     private static final Pattern YAML_PROPERTIES = Pattern.compile(
-            "(?:^|[:{\\[,?])[ \\t]*" + YAML_NODE_PROPERTY + "++$");
-    private static final Pattern YAML_QUOTED_START = Pattern.compile(
-            "(?i)" + SECRET_KEY + ":[ \\t]*" + YAML_NODE_PROPERTY + "*+([\"'])");
+            "(?:^|[:{\\[,?])[ \\t]*" + YAML_SPACED_PROPERTY + "++$");
+    private static final Pattern YAML_CREDENTIAL_START = Pattern.compile("(?i)" + SECRET_KEY + ":[ \\t]*"
+            + "(?:" + YAML_SPACED_PROPERTY + "*+(?=[\"'])|(?=" + YAML_DEFERRED_PROPERTIES + "))([\"'!&])");
     private static final Pattern FLOW_SECRET = Pattern.compile(
             "(?i)[{,][ \\t]*[\"']?" + SECRET_KEY + ":[ \\t]*[^\\s},\\]]");
     private static final Pattern CONFIG_ASSIGNMENT = Pattern.compile(
@@ -131,22 +135,28 @@ public final class ReviewPromptRedaction {
         boolean javascript = kind == TextKind.JAVASCRIPT || kind == TextKind.UNSPECIFIED
                 && JAVASCRIPT_SNIPPET.matcher(line).find();
         var syntax = yaml ? QuoteSyntax.YAML : javascript ? QuoteSyntax.JAVASCRIPT : QuoteSyntax.OTHER;
-        // A bare snippet can look like a YAML mapping and still be a source string continuation.
-        return hasUnclosedQuotedAssignment(line, syntax) || kind == TextKind.UNSPECIFIED && yaml
-                && line.endsWith("\\") && hasUnclosedQuotedAssignment(line, QuoteSyntax.JAVASCRIPT);
+        if (hasMultilineCredential(line, syntax, yaml ? YAML_CREDENTIAL_START : QUOTED_START)) return true;
+        if (kind != TextKind.UNSPECIFIED || !yaml) return false;
+        // A path-free mapping or array can also be JavaScript with source escapes or a template literal.
+        if (line.endsWith("\\")) return hasMultilineCredential(line, QuoteSyntax.JAVASCRIPT, QUOTED_START);
+        return line.indexOf('`') >= 0 && hasMultilineCredential(line, QuoteSyntax.JAVASCRIPT, TEMPLATE_START);
     }
 
-    private boolean hasUnclosedQuotedAssignment(String line, QuoteSyntax syntax) {
-        var assignments = (syntax == QuoteSyntax.YAML ? YAML_QUOTED_START : QUOTED_START).matcher(line);
+    private boolean hasMultilineCredential(String line, QuoteSyntax syntax, Pattern credentialStart) {
+        var assignments = credentialStart.matcher(line);
         boolean hasAssignment = assignments.find();
         var regexKeywords = REGEX_PREFIX.matcher(line);
         int previous = -1;
         boolean regexKeyword = false;
         for (int i = 0; hasAssignment && i < line.length(); i++) {
-            char quote = line.charAt(i);
-            if (Character.isWhitespace(quote)) continue;
+            char character = line.charAt(i);
+            if (Character.isWhitespace(character)) continue;
+            if (syntax == QuoteSyntax.YAML && character == '#'
+                    && (i == 0 || Character.isWhitespace(line.charAt(i - 1)))) {
+                return false;
+            }
             if (syntax == QuoteSyntax.JAVASCRIPT) {
-                if (Character.isJavaIdentifierStart(quote)) {
+                if (Character.isJavaIdentifierStart(character)) {
                     int end = i + 1;
                     while (end < line.length() && Character.isJavaIdentifierPart(line.charAt(end))) end++;
                     // Member names remain identifiers even when they spell a keyword.
@@ -156,7 +166,7 @@ public final class ReviewPromptRedaction {
                     i = previous;
                     continue;
                 }
-                if (quote == '/') {
+                if (character == '/') {
                     if (line.startsWith("//", i)) return false;
                     if (line.startsWith("/*", i)) {
                         int end = line.indexOf("*/", i + 2);
@@ -174,22 +184,25 @@ public final class ReviewPromptRedaction {
                 }
             }
             regexKeyword = false;
-            if (!isQuote(quote)) {
-                previous = i;
-                continue;
-            }
 
             // Matches inside an ordinary token are data, so skip them with that token.
             while (hasAssignment && assignments.start(1) < i) hasAssignment = assignments.find();
             boolean sensitive = hasAssignment && assignments.start(1) == i;
-            boolean startsToken = startsQuotedToken(line, i, previous, syntax);
+            if (!isQuote(character)) {
+                // A YAML anchor or tag can introduce a value on a later line.
+                if (sensitive && startsValueToken(line, i, previous, syntax)) return true;
+                previous = i;
+                continue;
+            }
+
+            boolean startsToken = startsValueToken(line, i, previous, syntax);
             if (!startsToken && (syntax == QuoteSyntax.YAML || !sensitive)) {
                 previous = i;
                 continue;
             }
             if (sensitive && line.startsWith("\"\"\"", i)) return true;
 
-            int end = closingQuote(line, i + 1, quote, syntax == QuoteSyntax.YAML && quote == '\'');
+            int end = closingQuote(line, i + 1, character, syntax == QuoteSyntax.YAML && character == '\'');
             if (end < 0) return sensitive;
             previous = end;
             i = end;
@@ -201,7 +214,7 @@ public final class ReviewPromptRedaction {
         return character == '"' || character == '\'' || character == '`';
     }
 
-    private boolean startsQuotedToken(String line, int offset, int previous, QuoteSyntax syntax) {
+    private boolean startsValueToken(String line, int offset, int previous, QuoteSyntax syntax) {
         if (previous < 0) return true;
         char preceding = line.charAt(previous);
         if (syntax != QuoteSyntax.YAML) return ":=,([{+?-".indexOf(preceding) >= 0;

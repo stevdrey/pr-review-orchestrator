@@ -1238,6 +1238,29 @@ class OpenAiDeepReviewIntegrationTest {
     }
 
     @Test
+    void masksTemplateContextAndDeferredAnchoredYamlInTheOutgoingPrompt() {
+        var original = input(approveBaseline());
+        String yamlHeader = "credentials: {password: &fixture";
+        String yamlStart = "  'syntheticAnchorFirst";
+        String yamlEnd = "  syntheticAnchorContinuation'}";
+        guidanceFiles = Map.of("AGENTS.md", String.join("\n", yamlHeader, yamlStart, yamlEnd));
+        String path = "config/credentials.yaml";
+        var diff = List.of(original.diff().getFirst(), addedLine(path, 1, yamlHeader),
+                addedLine(path, 2, yamlStart), addedLine(path, 3, yamlEnd));
+        var input = new DeepReview.Input(PR, BASE, HEAD, original.expectedVersion(), 0, 1, diff,
+                "[ { password: `syntheticTemplateFirst\nsyntheticTemplateContinuation` } ];");
+
+        assertEquals(COMPLETED, provider(Duration.ofSeconds(3), () -> {}).review(input).status());
+        var sent = JSON.readTree(JSON.readTree(submitted.get()).path("input").asString());
+        for (int i = 1; i < diff.size(); i++) {
+            assertEquals("[REDACTED]", sent.path("diff").get(i).path("text").asString());
+        }
+        assertEquals("[REDACTED]", sent.path("context").asString());
+        assertEquals("[REDACTED]", sent.path("repository_guidance").path(0).path("text").asString());
+        assertFalse(submitted.get().contains("synthetic"));
+    }
+
+    @Test
     void guidanceRequiresExplicitApprovalAtAdmissionAndUnderTheSendFence() {
         guidanceFiles = Map.of("AGENTS.md", "Review arithmetic.");
         var input = input(approveBaseline());
