@@ -1261,10 +1261,11 @@ class OpenAiDeepReviewIntegrationTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"'''", "\"\"\""})
-    void masksTripleQuotedCredentialsInGuidanceAndTheDiff(String delimiter) {
+    @ValueSource(strings = {"'''", "\"\"\"", "r'''", "BR\"\"\"", "rf'''"})
+    void masksTripleQuotedCredentialsInGuidanceAndTheDiff(String opening) {
         var original = input(approveBaseline());
-        String assignment = "password = " + delimiter;
+        String delimiter = opening.substring(opening.length() - 3);
+        String assignment = "password = " + opening;
         guidanceFiles = Map.of("AGENTS.md", String.join("\n", "```python", assignment,
                 "syntheticGuidanceValue", delimiter, "```"));
         String path = "config/credentials.py";
@@ -1278,6 +1279,26 @@ class OpenAiDeepReviewIntegrationTest {
         for (int i = 1; i < diff.size(); i++) {
             assertEquals("[REDACTED]", sent.path("diff").get(i).path("text").asString());
         }
+        assertFalse(submitted.get().contains("synthetic"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"'''", "r'''", "\"\"\""})
+    void preservesGuidanceAndDiffAfterAClosedTripleQuotedCredential(String opening) {
+        var original = input(approveBaseline());
+        String delimiter = opening.substring(opening.length() - 3);
+        String assignment = "password = " + opening + "syntheticClosedValue" + delimiter;
+        guidanceFiles = Map.of("AGENTS.md", assignment + "\n    Review arithmetic.");
+        String path = "config/credentials.py";
+        var diff = List.of(original.diff().getFirst(), addedLine(path, 1, assignment),
+                addedLine(path, 2, "review_total()"));
+        var input = new DeepReview.Input(PR, BASE, HEAD, original.expectedVersion(), 0, 1, diff, "");
+
+        assertEquals(COMPLETED, provider(Duration.ofSeconds(3), () -> {}).review(input).status());
+        var sent = JSON.readTree(JSON.readTree(submitted.get()).path("input").asString());
+        assertEquals("[REDACTED]\n    Review arithmetic.", sent.path("repository_guidance").path(0).path("text").asString());
+        assertEquals("[REDACTED]", sent.path("diff").path(1).path("text").asString());
+        assertEquals("review_total()", sent.path("diff").path(2).path("text").asString());
         assertFalse(submitted.get().contains("synthetic"));
     }
 

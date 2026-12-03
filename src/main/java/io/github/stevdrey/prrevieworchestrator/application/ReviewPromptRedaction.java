@@ -20,6 +20,13 @@ public final class ReviewPromptRedaction {
     private static final Pattern BARE_SPLIT_START = Pattern.compile(
             "(?i)^[ \\t]*(?:export[ \\t]+)?[\"']?" + SPLIT_ASSIGNMENT);
     private static final Pattern QUOTED_START = Pattern.compile("(?i)" + ASSIGNMENT + "([\"'`])");
+    private static final String PYTHON_STRING_PREFIX = "(?:[rubft]|r[bft]|[bft]r)";
+    private static final String TRIPLE_DELIMITER = "(?:\"\"\"|''')";
+    private static final String SOURCE_TRIPLE_LITERAL = PYTHON_STRING_PREFIX + "?" + TRIPLE_DELIMITER;
+    private static final Pattern SOURCE_TRIPLE_VALUE = Pattern.compile("(?i)" + SOURCE_TRIPLE_LITERAL);
+    private static final Pattern SOURCE_TRIPLE_ASSIGNMENT = Pattern.compile("(?i)" + ASSIGNMENT + SOURCE_TRIPLE_LITERAL);
+    private static final Pattern SOURCE_QUOTED_START = Pattern.compile(
+            "(?i)" + ASSIGNMENT + "(?:" + PYTHON_STRING_PREFIX + "(?=" + TRIPLE_DELIMITER + "))?([\"'`])");
     private static final Pattern TEMPLATE_START = Pattern.compile("(?i)" + ASSIGNMENT + "(`)");
     private static final Pattern SECRET_LINE = Pattern.compile(
             "(?i)(?<![a-z0-9])(?:gh[pousr]_[a-z0-9]{12,}|github_pat_[a-z0-9_]{12,}|sk-[a-z0-9_-]{16,}|"
@@ -67,7 +74,7 @@ public final class ReviewPromptRedaction {
             return this == JAVASCRIPT || this == SOURCE;
         }
     }
-    private enum QuoteSyntax { YAML, JAVASCRIPT, OTHER }
+    private enum QuoteSyntax { YAML, JAVASCRIPT, SOURCE, OTHER }
 
     private final String knownSecret;
 
@@ -120,6 +127,12 @@ public final class ReviewPromptRedaction {
         if (kind.source()) return false;
         var assignment = CONFIG_ASSIGNMENT.matcher(line);
         if (!assignment.find() || isSourceExpression(assignment.group(1).stripTrailing(), kind)) return false;
+        if (kind == TextKind.UNSPECIFIED
+                && SOURCE_TRIPLE_VALUE.matcher(line).region(assignment.start(1), line.length()).lookingAt()
+                && quoteSyntax(line, kind) == QuoteSyntax.SOURCE) {
+            // The quote scan handles continuations of triple-quoted values.
+            return false;
+        }
         return line.stripTrailing().endsWith("\\") || continuation != null
                 && !continuation.isBlank() && indentation(continuation) > indentation(line);
     }
@@ -130,16 +143,25 @@ public final class ReviewPromptRedaction {
 
     private boolean startsAssignmentBlock(String line, TextKind kind) {
         if (YAML_BLOCK_START.matcher(line).find()) return true;
-        boolean yaml = kind == TextKind.YAML || kind == TextKind.UNSPECIFIED
-                && (YAML_MAPPING.matcher(line).find() || FLOW_CONFIGURATION.matcher(line).find());
-        boolean javascript = kind == TextKind.JAVASCRIPT || kind == TextKind.UNSPECIFIED
-                && JAVASCRIPT_SNIPPET.matcher(line).find();
-        var syntax = yaml ? QuoteSyntax.YAML : javascript ? QuoteSyntax.JAVASCRIPT : QuoteSyntax.OTHER;
-        if (hasMultilineCredential(line, syntax, yaml ? YAML_CREDENTIAL_START : QUOTED_START)) return true;
-        if (kind != TextKind.UNSPECIFIED || !yaml) return false;
+        var syntax = quoteSyntax(line, kind);
+        var credentialStart = switch (syntax) {
+            case YAML -> YAML_CREDENTIAL_START;
+            case SOURCE -> SOURCE_QUOTED_START;
+            case JAVASCRIPT, OTHER -> QUOTED_START;
+        };
+        if (hasMultilineCredential(line, syntax, credentialStart)) return true;
+        if (kind != TextKind.UNSPECIFIED || syntax != QuoteSyntax.YAML) return false;
         // A path-free mapping or array can also be JavaScript with source escapes or a template literal.
         if (line.endsWith("\\")) return hasMultilineCredential(line, QuoteSyntax.JAVASCRIPT, QUOTED_START);
         return line.indexOf('`') >= 0 && hasMultilineCredential(line, QuoteSyntax.JAVASCRIPT, TEMPLATE_START);
+    }
+
+    private QuoteSyntax quoteSyntax(String line, TextKind kind) {
+        if (kind == TextKind.YAML || kind == TextKind.UNSPECIFIED
+                && (YAML_MAPPING.matcher(line).find() || FLOW_CONFIGURATION.matcher(line).find())) return QuoteSyntax.YAML;
+        if (kind == TextKind.JAVASCRIPT || kind == TextKind.UNSPECIFIED
+                && JAVASCRIPT_SNIPPET.matcher(line).find()) return QuoteSyntax.JAVASCRIPT;
+        return kind.configuration() ? QuoteSyntax.OTHER : QuoteSyntax.SOURCE;
     }
 
     private boolean hasMultilineCredential(String line, QuoteSyntax syntax, Pattern credentialStart) {
@@ -200,12 +222,14 @@ public final class ReviewPromptRedaction {
                 previous = i;
                 continue;
             }
-            // YAML uses doubled apostrophes inside a single-quoted scalar.
-            if (sensitive && (line.startsWith("\"\"\"", i)
-                    || syntax == QuoteSyntax.OTHER && line.startsWith("'''", i))) return true;
-
-            int end = closingQuote(line, i + 1, character, syntax == QuoteSyntax.YAML && character == '\'');
+            if (sensitive && syntax != QuoteSyntax.SOURCE && line.startsWith("\"\"\"", i)) return true;
+            String delimiter = String.valueOf(character);
+            if (syntax == QuoteSyntax.SOURCE && character != '`' && line.startsWith(delimiter.repeat(3), i)) {
+                delimiter = delimiter.repeat(3);
+            }
+            int end = closingQuote(line, i + delimiter.length(), delimiter, syntax == QuoteSyntax.YAML && character == '\'');
             if (end < 0) return sensitive;
+            if (sensitive && delimiter.length() == 3 && mayContinueAfterLiteral(line, end + 1)) return true;
             previous = end;
             i = end;
         }
@@ -214,6 +238,12 @@ public final class ReviewPromptRedaction {
 
     private boolean isQuote(char character) {
         return character == '"' || character == '\'' || character == '`';
+    }
+
+    private boolean mayContinueAfterLiteral(String line, int offset) {
+        String suffix = line.substring(offset).stripLeading();
+        // Concatenation or an explicit line continuation can extend a closed literal.
+        return !suffix.isEmpty() && "#;,)]}".indexOf(suffix.charAt(0)) < 0;
     }
 
     private boolean startsValueToken(String line, int offset, int previous, QuoteSyntax syntax) {
@@ -249,14 +279,16 @@ public final class ReviewPromptRedaction {
         return -1;
     }
 
-    private int closingQuote(String line, int start, char quote, boolean yamlSingleQuote) {
+    private int closingQuote(String line, int start, String delimiter, boolean yamlSingleQuote) {
         for (int i = start; i < line.length(); i++) {
             char current = line.charAt(i);
             if (current == '\\' && !yamlSingleQuote) {
                 i++;
-            } else if (current == quote) {
+            } else if (line.startsWith(delimiter, i)) {
                 // YAML single-quoted values escape a quote by doubling it. Backslashes are literal.
-                if (!yamlSingleQuote || i + 1 == line.length() || line.charAt(i + 1) != quote) return i;
+                if (!yamlSingleQuote || i + 1 == line.length() || line.charAt(i + 1) != '\'') {
+                    return i + delimiter.length() - 1;
+                }
                 i++;
             }
         }
@@ -275,6 +307,7 @@ public final class ReviewPromptRedaction {
 
     private boolean containsSingleLineSecret(String line, TextKind kind) {
         if (SECRET_LINE.matcher(line).find()) return true;
+        if (SOURCE_TRIPLE_ASSIGNMENT.matcher(line).find() && quoteSyntax(line, kind) == QuoteSyntax.SOURCE) return true;
         if ((kind.configuration() || FLOW_CONFIGURATION.matcher(line).find()) && FLOW_SECRET.matcher(line).find()) {
             return true;
         }

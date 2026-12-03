@@ -24,6 +24,7 @@ class ReviewPromptRedactionTest {
         "String password = \"syntheticFixture0123456789\";",
         "password: |\n  syntheticFixture0123456789",
         "password: |2- # fixture\n  syntheticFixture0123456789",
+        "password: r'''syntheticPlainHead\n  syntheticPlainContinuation",
         "credentials: {token: \"first\", password: \"syntheticHead\n  syntheticContinuation\"}",
         "credentials: {password: \"first \\\"value\", token: 'synthetic ''quoted'' head\n  syntheticContinuation'}",
         "credentials: {token: 'literal backslash\\', password: \"syntheticHead\n  syntheticContinuation\"}",
@@ -55,6 +56,11 @@ class ReviewPromptRedactionTest {
         "password = first fixture fragment\n    synthetic second fragment",
         "String password = \"\"\"\n    syntheticFixture0123456789\n    \"\"\";",
         "password = '''\nsyntheticFixture0123456789\n'''",
+        "password = r'''\nsyntheticFixture0123456789\n'''",
+        "password = BR\"\"\"\nsyntheticFixture0123456789\n\"\"\"",
+        "password = rf'''\nsyntheticFixture0123456789\n'''",
+        "password = r'''syntheticHead\\'''\nsyntheticContinuation'''",
+        "password = '''closed''' '''syntheticHead\nsyntheticContinuation'''",
         "String password =\n    String.valueOf(\"syntheticFixture0123456789\");",
         "String password =\n    \"syntheticFixture0123456789\";"
     })
@@ -68,6 +74,10 @@ class ReviewPromptRedactionTest {
         "credentials: {token: \"first\", password: \"second\"}",
         "credentials: {token: 'a ''quote''', password: 'second'}",
         "credentials: {password: '''closed'''}",
+        "password = '''closed'''",
+        "password = ''''''",
+        "password = \"\"\"closed\"\"\" # fixture",
+        "configure(password=Rb'''closed''')",
         "credentials: {token: 'literal backslash\\', password: \"second\"}",
         "credentials: {token: 'password: \"inside the first value', password: \"second\"}",
         "credentials: {note: \"Example password: 'placeholder\", token: 'closed'}",
@@ -80,6 +90,12 @@ class ReviewPromptRedactionTest {
     void masksClosedValuesWithoutRemovingTheFollowingLine(String mapping) {
         String text = mapping + "\nowner: review-team";
         assertEquals("[REDACTED]\nowner: review-team", redaction.redact(text));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"password = r'''closed'''", "password = '''closed'''", "password = \"\"\"closed\"\"\""})
+    void preservesIndentedTextFollowingAClosedTripleQuotedCredential(String assignment) {
+        assertEquals("[REDACTED]\n    Review arithmetic.", redaction.redact(assignment + "\n    Review arithmetic."));
     }
 
     @ParameterizedTest
