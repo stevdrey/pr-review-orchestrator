@@ -62,7 +62,12 @@ class ReviewPromptRedactionTest {
         "password = r'''syntheticHead\\'''\nsyntheticContinuation'''",
         "password = '''closed''' '''syntheticHead\nsyntheticContinuation'''",
         "String password =\n    String.valueOf(\"syntheticFixture0123456789\");",
-        "String password =\n    \"syntheticFixture0123456789\";"
+        "String password =\n    \"syntheticFixture0123456789\";",
+        "String password = \"\" +\n\"syntheticContinuation\";",
+        "String password = \"head\" + \"middle\" + /* fixture */\n\"syntheticContinuation\";",
+        "String password = \"head\" + suffix() +\n\"syntheticContinuation\";",
+        "String password = \"head\" + (\n\"syntheticContinuation\");",
+        "const password = '' + // fixture\n'syntheticContinuation';"
     })
     void masksNamedCredentialValues(String text) {
         assertTrue(redaction.containsSecret(text));
@@ -78,6 +83,10 @@ class ReviewPromptRedactionTest {
         "password = ''''''",
         "password = \"\"\"closed\"\"\" # fixture",
         "configure(password=Rb'''closed''')",
+        "String password = \"first\" + \"second\"; // + in a comment",
+        "String password = \"first\" + suffix();",
+        "const password = 'closed'; // + in a comment",
+        "const password = 'closed' + /[']/.source;",
         "credentials: {token: 'literal backslash\\', password: \"second\"}",
         "credentials: {token: 'password: \"inside the first value', password: \"second\"}",
         "credentials: {note: \"Example password: 'placeholder\", token: 'closed'}",

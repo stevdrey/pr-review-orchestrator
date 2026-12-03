@@ -1303,6 +1303,25 @@ class OpenAiDeepReviewIntegrationTest {
     }
 
     @Test
+    void masksContinuationAfterAnOrdinaryQuotedCredentialInGuidanceAndTheDiff() {
+        var original = input(approveBaseline());
+        String assignment = "String password = \"\" +";
+        guidanceFiles = Map.of("AGENTS.md", String.join("\n", "```java", assignment,
+                "\"syntheticGuidanceContinuation\";", "```"));
+        String path = "config/Credentials.java";
+        var diff = List.of(original.diff().getFirst(), addedLine(path, 1, assignment),
+                addedLine(path, 2, "\"syntheticDiffContinuation\";"));
+        var input = new DeepReview.Input(PR, BASE, HEAD, original.expectedVersion(), 0, 1, diff, "");
+
+        assertEquals(COMPLETED, provider(Duration.ofSeconds(3), () -> {}).review(input).status());
+        var sent = JSON.readTree(JSON.readTree(submitted.get()).path("input").asString());
+        assertEquals("[REDACTED]", sent.path("repository_guidance").path(0).path("text").asString());
+        assertEquals("[REDACTED]", sent.path("diff").path(1).path("text").asString());
+        assertEquals("[REDACTED]", sent.path("diff").path(2).path("text").asString());
+        assertFalse(submitted.get().contains("synthetic"));
+    }
+
+    @Test
     void guidanceRequiresExplicitApprovalAtAdmissionAndUnderTheSendFence() {
         guidanceFiles = Map.of("AGENTS.md", "Review arithmetic.");
         var input = input(approveBaseline());

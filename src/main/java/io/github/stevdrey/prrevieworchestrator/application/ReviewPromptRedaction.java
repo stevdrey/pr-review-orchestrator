@@ -223,13 +223,12 @@ public final class ReviewPromptRedaction {
                 continue;
             }
             if (sensitive && syntax != QuoteSyntax.SOURCE && line.startsWith("\"\"\"", i)) return true;
-            String delimiter = String.valueOf(character);
-            if (syntax == QuoteSyntax.SOURCE && character != '`' && line.startsWith(delimiter.repeat(3), i)) {
-                delimiter = delimiter.repeat(3);
-            }
+            String delimiter = openingDelimiter(line, i, syntax);
             int end = closingQuote(line, i + delimiter.length(), delimiter, syntax == QuoteSyntax.YAML && character == '\'');
             if (end < 0) return sensitive;
-            if (sensitive && delimiter.length() == 3 && mayContinueAfterLiteral(line, end + 1)) return true;
+            if (sensitive && (syntax == QuoteSyntax.SOURCE || syntax == QuoteSyntax.JAVASCRIPT)
+                    && (delimiter.length() == 3 ? mayContinueAfterTripleLiteral(line, end + 1)
+                            : mayContinueAfterOrdinaryLiteral(line, end + 1, syntax))) return true;
             previous = end;
             i = end;
         }
@@ -240,10 +239,64 @@ public final class ReviewPromptRedaction {
         return character == '"' || character == '\'' || character == '`';
     }
 
-    private boolean mayContinueAfterLiteral(String line, int offset) {
+    private String openingDelimiter(String line, int offset, QuoteSyntax syntax) {
+        String quote = String.valueOf(line.charAt(offset));
+        if (syntax == QuoteSyntax.SOURCE && line.charAt(offset) != '`') {
+            String triple = quote.repeat(3);
+            if (line.startsWith(triple, offset)) return triple;
+        }
+        return quote;
+    }
+
+    private boolean mayContinueAfterTripleLiteral(String line, int offset) {
         String suffix = line.substring(offset).stripLeading();
         // Concatenation or an explicit line continuation can extend a closed literal.
         return !suffix.isEmpty() && "#;,)]}".indexOf(suffix.charAt(0)) < 0;
+    }
+
+    private boolean mayContinueAfterOrdinaryLiteral(String line, int offset, QuoteSyntax syntax) {
+        boolean pendingOperand = false;
+        int groupDepth = 0;
+        for (int i = offset; i < line.length(); i++) {
+            char character = line.charAt(i);
+            if (Character.isWhitespace(character)) continue;
+            if (line.startsWith("//", i) || syntax == QuoteSyntax.SOURCE && character == '#') break;
+            if (line.startsWith("/*", i)) {
+                int end = line.indexOf("*/", i + 2);
+                if (end < 0) break;
+                i = end + 1;
+                continue;
+            }
+            if (syntax == QuoteSyntax.JAVASCRIPT && character == '/' && pendingOperand) {
+                int end = javascriptRegexEnd(line, i, -1, false);
+                if (end >= 0) {
+                    pendingOperand = false;
+                    i = end;
+                    continue;
+                }
+            }
+            boolean opensGroup = "([{".indexOf(character) >= 0;
+            if (opensGroup) {
+                groupDepth++;
+            } else if (")]}".indexOf(character) >= 0) {
+                if (groupDepth == 0) return false;
+                groupDepth--;
+            } else if (groupDepth == 0 && (character == ';' || character == ',')) {
+                return false;
+            }
+            if (isQuote(character)) {
+                String delimiter = openingDelimiter(line, i, syntax);
+                int end = closingQuote(line, i + delimiter.length(), delimiter, false);
+                if (end < 0) return pendingOperand || groupDepth > 0;
+                i = end;
+            } else if (line.startsWith("++", i) || line.startsWith("+=", i)) {
+                pendingOperand = false;
+                i++;
+                continue;
+            }
+            pendingOperand = character == '+' || character == '\\' || opensGroup;
+        }
+        return pendingOperand || groupDepth > 0;
     }
 
     private boolean startsValueToken(String line, int offset, int previous, QuoteSyntax syntax) {
