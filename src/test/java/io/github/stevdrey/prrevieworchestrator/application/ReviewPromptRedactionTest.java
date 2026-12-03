@@ -1,0 +1,115 @@
+package io.github.stevdrey.prrevieworchestrator.application;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
+
+class ReviewPromptRedactionTest {
+    private final ReviewPromptRedaction redaction = new ReviewPromptRedaction(null);
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "AWS_SECRET_ACCESS_KEY=syntheticFixture+/0123456789 # configuration",
+        "aws_secret_access_key = syntheticFixture+/0123456789",
+        "aws.secretAccessKey: syntheticFixture+/0123456789",
+        "{\"aws_secret_access_key\": \"syntheticFixture+/0123456789\"}",
+        "export GITHUB_TOKEN=syntheticFixture0123456789",
+        "password: synthetic fixture passphrase",
+        "database: {user: sample, password: syntheticFixture}",
+        "PASSWORD=synthetic(fixture)",
+        "String password = \"syntheticFixture0123456789\";",
+        "password: |\n  syntheticFixture0123456789",
+        "password: |2- # fixture\n  syntheticFixture0123456789",
+        "credentials: {token: \"first\", password: \"syntheticHead\n  syntheticContinuation\"}",
+        "credentials: {password: \"first \\\"value\", token: 'synthetic ''quoted'' head\n  syntheticContinuation'}",
+        "credentials: {token: 'literal backslash\\', password: \"syntheticHead\n  syntheticContinuation\"}",
+        "credentials: {note: \"Example password: 'placeholder\", token: 'syntheticHead\n  syntheticContinuation'}",
+        "credentials: {password: 'closed', note: 'Example token: \"\"placeholder\"', api_key: \"syntheticHead\n  syntheticContinuation\"}",
+        "const settings = { password: 'syntheticHead it\\'s here\\\nsyntheticContinuation' };",
+        "{ password: 'syntheticHead it\\'s here\\\nsyntheticContinuation' }",
+        "const settings = { password: `syntheticHead\nsyntheticContinuation` };",
+        "const settings = { quoteMatcher: /['\"]/g, password: 'syntheticHead\\\nsyntheticContinuation' };",
+        "const settings = { quoteMatcher: /[/'\"]/g, password: 'syntheticHead\\\nsyntheticContinuation' };",
+        "const settings = { /* Example: ' placeholder */ password: 'syntheticHead\\\nsyntheticContinuation' };",
+        "const settings = { ratio: itemCount / batchSize, password: 'syntheticHead\\\nsyntheticContinuation' };",
+        "const settings = { ratio: metrics.return / samples, password: 'syntheticHead/path\\\nsyntheticContinuation' };",
+        "const settings = { ratio: metrics?. /* property */ return / samples, password: 'syntheticHead/path\\\nsyntheticContinuation' };",
+        "function rule() { return /['\"]/; } const settings = { password: 'syntheticHead\\\nsyntheticContinuation' };",
+        "credentials: {note: info-'quoted, password: 'syntheticHead\n  syntheticContinuation'}",
+        "credentials: {note: &hint \"Example password: 'placeholder\", token: 'syntheticHead\n  syntheticContinuation'}",
+        "credentials: {password: &fixture 'syntheticHead\n  syntheticContinuation'}",
+        "credentials: {password: !!str &fixture \"syntheticHead\n  syntheticContinuation\"}",
+        "'password': 'synthetic ''quoted'' head\nsyntheticContinuation'",
+        "\"password\": 'synthetic ''quoted'' head\nsyntheticContinuation'",
+        "PASSWORD=\"synthetic first line\n synthetic second line\"",
+        "PASSWORD=\"synthetic escaped \\\" quote\n synthetic second line\"",
+        "password =\n    syntheticFixture();",
+        "password = first fixture fragment\n    synthetic second fragment",
+        "String password = \"\"\"\n    syntheticFixture0123456789\n    \"\"\";",
+        "String password =\n    String.valueOf(\"syntheticFixture0123456789\");",
+        "String password =\n    \"syntheticFixture0123456789\";"
+    })
+    void masksNamedCredentialValues(String text) {
+        assertTrue(redaction.containsSecret(text));
+        assertEquals("[REDACTED]", redaction.redact(text));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "credentials: {token: \"first\", password: \"second\"}",
+        "credentials: {token: 'a ''quote''', password: 'second'}",
+        "credentials: {token: 'literal backslash\\', password: \"second\"}",
+        "credentials: {token: 'password: \"inside the first value', password: \"second\"}",
+        "credentials: {note: \"Example password: 'placeholder\", token: 'closed'}",
+        "'password': 'fixture backslash\\'",
+        "\"password\": 'fixture backslash\\'",
+        "credentials: {password: &fixture 'fixture backslash\\'}"
+    })
+    void masksClosedValuesWithoutRemovingTheFollowingLine(String mapping) {
+        String text = mapping + "\nowner: review-team";
+        assertEquals("[REDACTED]\nowner: review-team", redaction.redact(text));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "var token = tokens.issueNamedContentsRead(scope);",
+        "var token =\n    tokens.issueNamedContentsRead(scope);",
+        "token = tokenProvider.get();",
+        "token = lastToken;",
+        "var password = credential.password();",
+        "const options = { token: tokenProvider.get() };",
+        "const options = { quoteMatcher: /['\"]/, token: tokenProvider.get() };",
+        "return { password: credential.password() };",
+        "token==expected"
+    })
+    void preservesCodeThatRefersToCredentials(String text) {
+        assertFalse(redaction.containsSecret(text));
+        assertEquals(text, redaction.redact(text));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {".env.production", "service/settings.properties", "service/config.yaml"})
+    void masksConfigurationValuesThatResembleSourceStatements(String path) {
+        assertTrue(redaction.containsSecretInFile(path, "password=fixture(value);"));
+        assertTrue(redaction.hasSensitiveContinuation(path, "password =", "    fixture(value);"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"src/settings.js", "src/settings.ts"})
+    void usesSourceEscapesForABareObjectPropertyInTheDiff(String path) {
+        assertTrue(redaction.startsSensitiveBlock(path, "{ password: 'syntheticHead it\\'s here\\"));
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "service/client.py,token = credential_provider.issue()",
+        "service/client.ts,token = tokenProvider.issue()"
+    })
+    void preservesCredentialReferencesWithoutASemicolonInSourceFiles(String path, String code) {
+        assertFalse(redaction.containsSecretInFile(path, code));
+    }
+}

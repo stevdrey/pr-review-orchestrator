@@ -73,6 +73,7 @@ The bootstrap contains PostgreSQL/Flyway schema, database integration tests and 
 - [Repository review policy and local operator controls](docs/development/repository-review-policy.md)
 - [Provider usage accounting, hard caps and reconciliation](docs/development/provider-usage-budget.md)
 - [OpenAI Responses deep review and activation](docs/development/openai-deep-review.md)
+- [Repository review guidance, skill selection and provenance](docs/development/repository-review-guidance.md)
 - [Opt-in GitHub finding publication](docs/development/finding-publication.md)
 - [Review observability, operator dashboard and alerts](docs/development/review-observability.md)
 - [CI reconciliation, iteration limits and human intervention](docs/development/ci-and-iteration-policy.md)

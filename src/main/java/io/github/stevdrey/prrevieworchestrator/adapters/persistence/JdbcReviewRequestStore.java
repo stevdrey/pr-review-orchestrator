@@ -17,6 +17,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionTemplate;
+import tools.jackson.databind.json.JsonMapper;
 import static io.github.stevdrey.prrevieworchestrator.domain.ReviewRequestFailure.Code.*;
 
 /** Permanent reservation, one-shot send permit, then an authorized bounded send.
@@ -25,6 +26,7 @@ import static io.github.stevdrey.prrevieworchestrator.domain.ReviewRequestFailur
 public final class JdbcReviewRequestStore implements ReviewRequestStore, DeepReviewRequests {
     private static final Duration DEEP_DEADLINE = Duration.ofSeconds(45);
     private static final Duration DEEP_COMMIT_MARGIN = Duration.ofSeconds(2);
+    private static final JsonMapper JSON = JsonMapper.builder().build();
     private final JdbcTemplate jdbc;
     private final TransactionTemplate transactions;
     private final TransactionTemplate deepTransactions;
@@ -257,6 +259,31 @@ public final class JdbcReviewRequestStore implements ReviewRequestStore, DeepRev
     }
 
     @Override
+    public Optional<UUID> findMeteredDeepReview(DeepReview.Input input, Runnable authorize) {
+        requireIndependentDispatch();
+        var request = deepRequest(input);
+        return transaction(() -> {
+            authorize.run();
+            return jdbc.query("""
+                    SELECT r.id, r.actor_id, r.request_trigger, r.deep_guidance ->> 'baseSha' AS base_sha
+                    FROM review_requests r
+                    JOIN provider_usage_attempts u ON u.invocation_id = r.id AND u.ordinal = 1
+                        AND (u.installation_id, u.repository_id, u.pr_number, u.head_sha, u.provider)
+                          = (r.installation_id, r.repository_id, r.pr_number, r.head_sha, r.provider)
+                    WHERE r.request_key = ?
+                    """, (rs, row) -> {
+                if (rs.getLong("actor_id") != input.actorId()
+                        || !request.trigger().name().equals(rs.getString("request_trigger"))) {
+                    throw new ReviewRequestFailure(ACTOR_DENIED);
+                }
+                String base = rs.getString("base_sha");
+                if (base != null && !base.equals(input.baseSha())) throw new ReviewRequestFailure(POLICY_DENIED);
+                return rs.getObject("id", UUID.class);
+            }, request.key()).stream().findFirst();
+        });
+    }
+
+    @Override
     public UUID reserveDeepReview(DeepReview.Input input, Runnable authorize, Runnable requireCurrentBeforePause) {
         var request = deepRequest(input);
         return reserveRequest(request, input.actorId(), RepositoryReviewPolicy.MAX_ITERATIONS, authorize,
@@ -278,9 +305,10 @@ public final class JdbcReviewRequestStore implements ReviewRequestStore, DeepRev
      * PR and membership locks until the bounded observation returns. Provider usage owns settlement.
      */
     @Override
-    public void sendDeepReview(DeepReview.Input input, UUID id, Runnable authorize, Duration effectWindow,
-            Consumer<Runnable> effect) {
+    public void sendDeepReview(DeepReview.Input input, UUID id, ReviewGuidance.Provenance guidance,
+            Runnable authorize, Duration effectWindow, Consumer<Runnable> effect) {
         requireIndependentDispatch();
+        if (!input.baseSha().equals(guidance.baseSha())) throw new ReviewRequestFailure(POLICY_DENIED);
         var request = deepRequest(input);
         var pr = request.pr();
         // Durably consume the permit before the effect, so a later rollback cannot hide a POST.
@@ -289,10 +317,10 @@ public final class JdbcReviewRequestStore implements ReviewRequestStore, DeepRev
             PostgresLocks.lockPr(jdbc, pr);
             requireDeepBaseline(input, requireCurrentVisit(request));
             int claimed = jdbc.update("""
-                    UPDATE review_requests SET state = 'ATTEMPTED'
+                    UPDATE review_requests SET state = 'ATTEMPTED', deep_guidance = CAST(? AS jsonb)
                     WHERE id = ? AND request_key = ? AND request_trigger = 'APPROVED_DEEP_REVIEW'
                       AND actor_id = ? AND state = 'RESERVED'
-                    """, id, request.key(), input.actorId());
+                    """, JSON.writeValueAsString(guidance), id, request.key(), input.actorId());
             if (claimed != 1) throw new ReviewRequestFailure(POLICY_DENIED);
             return null;
         });

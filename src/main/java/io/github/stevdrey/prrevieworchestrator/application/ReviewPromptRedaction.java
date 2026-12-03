@@ -1,0 +1,282 @@
+package io.github.stevdrey.prrevieworchestrator.application;
+
+import java.util.regex.Pattern;
+import java.util.stream.Collectors;
+
+/** Defense in depth for credentials recognizable from their format or an explicit assignment. */
+public final class ReviewPromptRedaction {
+    private static final Pattern PRIVATE_KEY = Pattern.compile(
+            "(?is)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\\z)");
+    private static final Pattern PRIVATE_KEY_MARKER = Pattern.compile("(?i)-----(?:BEGIN|END) [A-Z0-9 ]*PRIVATE KEY-----");
+    private static final String SECRET_KEY = "\\b(?:[a-z0-9_.-]{0,80}[_.-])?"
+            + "(?:password|passwd|secret[_-]?access[_-]?key|secret|api[_-]?key|token|client[_-]?secret)"
+            + "[\"']?[ \\t]*";
+    private static final String ASSIGNMENT = SECRET_KEY + "[:=](?![=])[ \\t]*";
+    private static final String SPLIT_ASSIGNMENT = SECRET_KEY + "=(?![=])[ \\t]*$";
+    private static final String YAML_BLOCK = "^[ \\t]*(?:-[ \\t]+)?[\"']?" + SECRET_KEY
+            + ":[ \\t]*(?:[|>](?:[+-][1-9]?|[1-9][+-]?)?)?[ \\t]*(?:#.*)?$";
+    private static final Pattern YAML_BLOCK_START = Pattern.compile("(?i)" + YAML_BLOCK);
+    private static final Pattern SPLIT_START = Pattern.compile("(?i)" + SPLIT_ASSIGNMENT);
+    private static final Pattern BARE_SPLIT_START = Pattern.compile(
+            "(?i)^[ \\t]*(?:export[ \\t]+)?[\"']?" + SPLIT_ASSIGNMENT);
+    private static final Pattern QUOTED_START = Pattern.compile("(?i)" + ASSIGNMENT + "([\"'`])");
+    private static final Pattern SECRET_LINE = Pattern.compile(
+            "(?i)(?<![a-z0-9])(?:gh[pousr]_[a-z0-9]{12,}|github_pat_[a-z0-9_]{12,}|sk-[a-z0-9_-]{16,}|"
+            + "(?:AKIA|ASIA)[A-Z0-9]{16}|xox[baprs]-[a-z0-9-]{12,})|"
+            + "\\bbearer[ \\t]+[a-z0-9_./+=~-]{8,}|\\b[a-z][a-z0-9+.-]{0,20}://[^\\s/:@]+:[^\\s/@]+@|"
+            + ASSIGNMENT + "(?:\"[^\"\\r\\n]+|'[^'\\r\\n]+|`[^`\\r\\n]+)");
+    private static final Pattern FLOW_CONFIGURATION = Pattern.compile(
+            "^[ \\t]*(?:-[ \\t]+)?(?:[^\\s:#{}\\[\\]][^:#{}\\[\\]]*:[ \\t]*)?[{\\[]");
+    private static final String YAML_KEY = "(?:[a-zA-Z0-9_.-]+|'(?:[^']++|'')*+'|\"(?:[^\"\\\\]++|\\\\.)*+\")";
+    private static final Pattern YAML_MAPPING = Pattern.compile("^[ \\t]*(?:-[ \\t]+)?" + YAML_KEY + "[ \\t]*:[ \\t]+");
+    private static final String YAML_NODE_PROPERTY = "(?:(?:!<[^>]+>|[!&][^\\s,{}\\[\\]]*)[ \\t]+)";
+    private static final Pattern YAML_PROPERTIES = Pattern.compile(
+            "(?:^|[:{\\[,?])[ \\t]*" + YAML_NODE_PROPERTY + "++$");
+    private static final Pattern YAML_QUOTED_START = Pattern.compile(
+            "(?i)" + SECRET_KEY + ":[ \\t]*" + YAML_NODE_PROPERTY + "*+([\"'])");
+    private static final Pattern FLOW_SECRET = Pattern.compile(
+            "(?i)[{,][ \\t]*[\"']?" + SECRET_KEY + ":[ \\t]*[^\\s},\\]]");
+    private static final Pattern CONFIG_ASSIGNMENT = Pattern.compile(
+            "(?i)^[ \\t]*(?:export[ \\t]+|-[ \\t]+)?[\"']?" + ASSIGNMENT + "(\\S.*)");
+    private static final String IDENTIFIER = "[a-zA-Z_$][a-zA-Z0-9_$]*";
+    private static final String REFERENCE = IDENTIFIER + "(?:\\." + IDENTIFIER + ")*";
+    private static final String EXPRESSION = REFERENCE + "(?:\\([ \\t]*(?:" + REFERENCE
+            + "(?:[ \\t]*,[ \\t]*" + REFERENCE + ")*)?[ \\t]*\\))?";
+    private static final Pattern SOURCE_STATEMENT = Pattern.compile(EXPRESSION + "[ \\t]*;[ \\t]*(?://.*)?");
+    private static final Pattern SOURCE_EXPRESSION = Pattern.compile(EXPRESSION);
+    private static final Pattern YAML_FILE = Pattern.compile("(?i)\\.ya?ml$");
+    private static final Pattern CONFIG_FILE = Pattern.compile(
+            "(?i)(?:^|/)\\.env(?:\\.[^/]+)?$|\\.(?:env|properties|ini|json)$");
+    private static final Pattern JAVASCRIPT_FILE = Pattern.compile("(?i)\\.(?:[cm]?[jt]s|[jt]sx)$");
+    private static final Pattern JAVASCRIPT_SNIPPET = Pattern.compile(
+            "^[ \\t]*(?:const|let|var|export|return|function|throw)\\b");
+    private static final Pattern REGEX_PREFIX = Pattern.compile("return|throw|case|yield|await|typeof|void|delete");
+    private static final Pattern SOURCE_FILE = Pattern.compile("(?i)\\.(?:java|kt|kts|groovy|py)$");
+    private enum TextKind {
+        YAML, CONFIG, JAVASCRIPT, SOURCE, UNSPECIFIED;
+
+        boolean configuration() {
+            return this == YAML || this == CONFIG;
+        }
+
+        boolean source() {
+            return this == JAVASCRIPT || this == SOURCE;
+        }
+    }
+    private enum QuoteSyntax { YAML, JAVASCRIPT, OTHER }
+
+    private final String knownSecret;
+
+    public ReviewPromptRedaction(String knownSecret) {
+        this.knownSecret = knownSecret;
+    }
+
+    public String redact(String text) {
+        String masked = PRIVATE_KEY.matcher(text).replaceAll("[REDACTED]");
+        if (containsPrivateKeyMarker(masked) || containsAssignmentBlock(masked, TextKind.UNSPECIFIED)) return "[REDACTED]";
+        if (knownSecret != null) masked = masked.replace(knownSecret, "[REDACTED]");
+        return masked.lines().map(line -> containsSingleLineSecret(line, TextKind.UNSPECIFIED) ? "[REDACTED]" : line)
+                .collect(Collectors.joining("\n")) + lineEnding(masked);
+    }
+
+    public boolean containsSecret(String text) {
+        return containsSecret(text, TextKind.UNSPECIFIED);
+    }
+
+    public boolean containsSecretInFile(String path, String text) {
+        return containsSecret(text, textKind(path));
+    }
+
+    private TextKind textKind(String path) {
+        if (YAML_FILE.matcher(path).find()) return TextKind.YAML;
+        if (CONFIG_FILE.matcher(path).find()) return TextKind.CONFIG;
+        if (JAVASCRIPT_FILE.matcher(path).find()) return TextKind.JAVASCRIPT;
+        return SOURCE_FILE.matcher(path).find() ? TextKind.SOURCE : TextKind.UNSPECIFIED;
+    }
+
+    private boolean containsSecret(String text, TextKind kind) {
+        return containsPrivateKeyMarker(text) || containsAssignmentBlock(text, kind)
+                || knownSecret != null && text.contains(knownSecret)
+                || text.lines().anyMatch(line -> containsSingleLineSecret(line, kind));
+    }
+
+    public boolean startsSensitiveBlock(String path, String line) {
+        return containsPrivateKeyMarker(line) || startsAssignmentBlock(line, textKind(path));
+    }
+
+    public boolean hasSensitiveContinuation(String path, String line, String continuation) {
+        return hasSensitiveContinuation(line, continuation, textKind(path));
+    }
+
+    private boolean hasSensitiveContinuation(String line, String continuation, TextKind kind) {
+        if (SPLIT_START.matcher(line).find()) {
+            return continuation == null || kind == TextKind.UNSPECIFIED && BARE_SPLIT_START.matcher(line).find()
+                    || !isSourceExpression(continuation.strip(), kind);
+        }
+        if (kind.source()) return false;
+        var assignment = CONFIG_ASSIGNMENT.matcher(line);
+        if (!assignment.find() || isSourceExpression(assignment.group(1).stripTrailing(), kind)) return false;
+        return line.stripTrailing().endsWith("\\") || continuation != null
+                && !continuation.isBlank() && indentation(continuation) > indentation(line);
+    }
+
+    private int indentation(String line) {
+        return line.length() - line.stripLeading().length();
+    }
+
+    private boolean startsAssignmentBlock(String line, TextKind kind) {
+        if (YAML_BLOCK_START.matcher(line).find()) return true;
+        boolean yaml = kind == TextKind.YAML || kind == TextKind.UNSPECIFIED
+                && (YAML_MAPPING.matcher(line).find() || FLOW_CONFIGURATION.matcher(line).find());
+        boolean javascript = kind == TextKind.JAVASCRIPT || kind == TextKind.UNSPECIFIED
+                && JAVASCRIPT_SNIPPET.matcher(line).find();
+        var syntax = yaml ? QuoteSyntax.YAML : javascript ? QuoteSyntax.JAVASCRIPT : QuoteSyntax.OTHER;
+        // A bare snippet can look like a YAML mapping and still be a source string continuation.
+        return hasUnclosedQuotedAssignment(line, syntax) || kind == TextKind.UNSPECIFIED && yaml
+                && line.endsWith("\\") && hasUnclosedQuotedAssignment(line, QuoteSyntax.JAVASCRIPT);
+    }
+
+    private boolean hasUnclosedQuotedAssignment(String line, QuoteSyntax syntax) {
+        var assignments = (syntax == QuoteSyntax.YAML ? YAML_QUOTED_START : QUOTED_START).matcher(line);
+        boolean hasAssignment = assignments.find();
+        var regexKeywords = REGEX_PREFIX.matcher(line);
+        int previous = -1;
+        boolean regexKeyword = false;
+        for (int i = 0; hasAssignment && i < line.length(); i++) {
+            char quote = line.charAt(i);
+            if (Character.isWhitespace(quote)) continue;
+            if (syntax == QuoteSyntax.JAVASCRIPT) {
+                if (Character.isJavaIdentifierStart(quote)) {
+                    int end = i + 1;
+                    while (end < line.length() && Character.isJavaIdentifierPart(line.charAt(end))) end++;
+                    // Member names remain identifiers even when they spell a keyword.
+                    regexKeyword = (previous < 0 || ".#".indexOf(line.charAt(previous)) < 0)
+                            && regexKeywords.region(i, end).matches();
+                    previous = end - 1;
+                    i = previous;
+                    continue;
+                }
+                if (quote == '/') {
+                    if (line.startsWith("//", i)) return false;
+                    if (line.startsWith("/*", i)) {
+                        int end = line.indexOf("*/", i + 2);
+                        if (end < 0) return false;
+                        i = end + 1;
+                        continue;
+                    }
+                    int end = javascriptRegexEnd(line, i, previous, regexKeyword);
+                    if (end >= 0) {
+                        previous = end;
+                        i = end;
+                        regexKeyword = false;
+                        continue;
+                    }
+                }
+            }
+            regexKeyword = false;
+            if (!isQuote(quote)) {
+                previous = i;
+                continue;
+            }
+
+            // Matches inside an ordinary token are data, so skip them with that token.
+            while (hasAssignment && assignments.start(1) < i) hasAssignment = assignments.find();
+            boolean sensitive = hasAssignment && assignments.start(1) == i;
+            boolean startsToken = startsQuotedToken(line, i, previous, syntax);
+            if (!startsToken && (syntax == QuoteSyntax.YAML || !sensitive)) {
+                previous = i;
+                continue;
+            }
+            if (sensitive && line.startsWith("\"\"\"", i)) return true;
+
+            int end = closingQuote(line, i + 1, quote, syntax == QuoteSyntax.YAML && quote == '\'');
+            if (end < 0) return sensitive;
+            previous = end;
+            i = end;
+        }
+        return false;
+    }
+
+    private boolean isQuote(char character) {
+        return character == '"' || character == '\'' || character == '`';
+    }
+
+    private boolean startsQuotedToken(String line, int offset, int previous, QuoteSyntax syntax) {
+        if (previous < 0) return true;
+        char preceding = line.charAt(previous);
+        if (syntax != QuoteSyntax.YAML) return ":=,([{+?-".indexOf(preceding) >= 0;
+        if (preceding == ':') {
+            // A colon inside a plain scalar is not a separator. Quoted keys also permit JSON spacing.
+            int keyEnd = previous - 1;
+            while (keyEnd >= 0 && Character.isWhitespace(line.charAt(keyEnd))) keyEnd--;
+            return offset > previous + 1 || keyEnd >= 0 && isQuote(line.charAt(keyEnd));
+        }
+        if ((preceding == '-' || preceding == '?') && offset > previous + 1
+                && line.substring(0, previous).isBlank()) return true;
+        return ",[{".indexOf(preceding) >= 0 || YAML_PROPERTIES.matcher(line).region(0, offset).find();
+    }
+
+    private int javascriptRegexEnd(String line, int slash, int previous, boolean regexKeyword) {
+        if (previous >= 0 && "=([{,:;!?&|~^".indexOf(line.charAt(previous)) < 0
+                && !regexKeyword) return -1;
+        boolean characterClass = false;
+        for (int i = slash + 1; i < line.length(); i++) {
+            switch (line.charAt(i)) {
+                case '\\' -> i++;
+                case '[' -> characterClass = true;
+                case ']' -> characterClass = false;
+                case '/' -> {
+                    if (!characterClass) return i;
+                }
+                default -> { }
+            }
+        }
+        return -1;
+    }
+
+    private int closingQuote(String line, int start, char quote, boolean yamlSingleQuote) {
+        for (int i = start; i < line.length(); i++) {
+            char current = line.charAt(i);
+            if (current == '\\' && !yamlSingleQuote) {
+                i++;
+            } else if (current == quote) {
+                // YAML single-quoted values escape a quote by doubling it. Backslashes are literal.
+                if (!yamlSingleQuote || i + 1 == line.length() || line.charAt(i + 1) != quote) return i;
+                i++;
+            }
+        }
+        return -1;
+    }
+
+    private boolean containsAssignmentBlock(String text, TextKind kind) {
+        var lines = text.lines().toList();
+        for (int i = 0; i < lines.size(); i++) {
+            String line = lines.get(i);
+            if (startsAssignmentBlock(line, kind)
+                    || i + 1 < lines.size() && hasSensitiveContinuation(line, lines.get(i + 1), kind)) return true;
+        }
+        return false;
+    }
+
+    private boolean containsSingleLineSecret(String line, TextKind kind) {
+        if (SECRET_LINE.matcher(line).find()) return true;
+        if ((kind.configuration() || FLOW_CONFIGURATION.matcher(line).find()) && FLOW_SECRET.matcher(line).find()) {
+            return true;
+        }
+        var assignment = CONFIG_ASSIGNMENT.matcher(line);
+        return assignment.find() && !isSourceExpression(assignment.group(1).stripTrailing(), kind);
+    }
+
+    private boolean isSourceExpression(String value, TextKind kind) {
+        return !kind.configuration() && (SOURCE_STATEMENT.matcher(value).matches()
+                || kind.source() && SOURCE_EXPRESSION.matcher(value).matches());
+    }
+
+    private boolean containsPrivateKeyMarker(String text) {
+        return PRIVATE_KEY_MARKER.matcher(text).find();
+    }
+
+    private String lineEnding(String text) {
+        return text.endsWith("\n") || text.endsWith("\r") ? "\n" : "";
+    }
+}

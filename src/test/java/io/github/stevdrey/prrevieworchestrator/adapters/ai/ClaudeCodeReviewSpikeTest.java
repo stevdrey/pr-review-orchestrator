@@ -139,7 +139,7 @@ class ClaudeCodeReviewSpikeTest {
                 || !output.isObject()) {
             throw new IllegalStateException("No completed structured Claude Code result");
         }
-        return OpenAiReviewOutput.parse(output.toString(), INPUT);
+        return OpenAiReviewOutput.parse(output.toString(), INPUT.headSha(), INPUT.diff());
     }
 
     private static String text(JsonNode node) {

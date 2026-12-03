@@ -54,14 +54,14 @@ final class OpenAiReviewOutput {
 
     private OpenAiReviewOutput() {}
 
-    static List<DeepReview.Finding> parse(String content, DeepReview.Input input) {
+    static List<DeepReview.Finding> parse(String content, String headSha, List<DeepReview.DiffLine> evidenceLines) {
         var root = JSON.readTree(content);
         fields(root, Set.of("head_sha", "findings"));
         var findings = root.path("findings");
-        if (!input.headSha().equals(string(root.path("head_sha"), 64)) || !findings.isArray() || findings.size() > 20) {
+        if (!headSha.equals(string(root.path("head_sha"), 64)) || !findings.isArray() || findings.size() > 20) {
             throw invalid();
         }
-        var diff = input.diff().stream().collect(Collectors.toMap(DeepReview.DiffLine::location, Function.identity()));
+        var diff = evidenceLines.stream().collect(Collectors.toMap(DeepReview.DiffLine::location, Function.identity()));
         var result = new ArrayList<DeepReview.Finding>();
         for (var item : findings) {
             fields(item, Set.of("severity", "location", "summary", "evidence"));
