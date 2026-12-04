@@ -72,6 +72,9 @@ class ReviewPromptRedactionTest {
         "String password = String.valueOf(normalize(\n\"syntheticCallArgument\"));",
         "String password = new String(\n\"syntheticCallArgument\");",
         "String password = (\n\"syntheticCallArgument\");",
+        "const token: string = decode(\n'syntheticTypedArgument');",
+        "val password: String =\n\"syntheticTypedContinuation\"",
+        "password: str = r'''\nsyntheticTypedContinuation\n'''",
         "const settings = { password: decode(/* not a closer: ) */\n'syntheticCallArgument') };"
     })
     void masksNamedCredentialValues(String text) {
@@ -85,6 +88,7 @@ class ReviewPromptRedactionTest {
         "credentials: {token: 'a ''quote''', password: 'second'}",
         "credentials: {password: '''closed'''}",
         "password: string.valueOf(",
+        "password: String =",
         "password = '''closed'''",
         "password = ''''''",
         "password = \"\"\"closed\"\"\" # fixture",
@@ -95,6 +99,9 @@ class ReviewPromptRedactionTest {
         "String password = normalize(scope, String.valueOf(\"syntheticInlineArgument\"));",
         "String password = \"\" + \"syntheticInlineArgument\";",
         "const password = decode('syntheticInlineArgument');",
+        "const password: string = 'syntheticAnnotatedValue';",
+        "val password: String? = \"syntheticAnnotatedValue\"",
+        "const token: Box<string[]> | undefined = decode('syntheticAnnotatedValue');",
         "const password = 'closed'; // + in a comment",
         "const password = 'closed' + /[']/.source;",
         "credentials: {token: 'literal backslash\\', password: \"second\"}",
@@ -129,6 +136,10 @@ class ReviewPromptRedactionTest {
         "return { password: credential.password() };",
         "String password = String.valueOf(runtimePassword);",
         "const password = decode(credentialProvider.get());",
+        "const token: string = tokenProvider.get();",
+        "const token: string =\n    tokenProvider.get();",
+        "val token: String? = tokenProvider.get()",
+        "note: \"Example const password: string = 'sample';\"",
         "const password = decode(scope, /['\"]/);",
         "String password = decode(scope /* sample \"value\" */);",
         "String description = \"password = String.valueOf(\";\nReview arithmetic.",

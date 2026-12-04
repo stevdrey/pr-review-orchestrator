@@ -49,11 +49,19 @@ public final class ReviewPromptRedaction {
             "(?i)^[ \\t]*(?:export[ \\t]+|-[ \\t]+)?[\"']?" + ASSIGNMENT + "(\\S.*)");
     private static final String IDENTIFIER = "[a-zA-Z_$][a-zA-Z0-9_$]*";
     private static final String REFERENCE = IDENTIFIER + "(?:\\." + IDENTIFIER + ")*";
+    private static final String TYPE_ARGUMENT_CHARACTER = "[\\w.$?<>\\[\\],|&* \\t]";
+    private static final String TYPE_REFERENCE = REFERENCE + "(?:[ \\t]*<" + TYPE_ARGUMENT_CHARACTER + "+>)?"
+            + "(?:[ \\t]*\\[" + TYPE_ARGUMENT_CHARACTER + "*\\])?\\??";
+    private static final String ANNOTATED_ASSIGNMENT = SECRET_KEY + ":[ \\t]*" + TYPE_REFERENCE
+            + "(?:[ \\t]*[|&][ \\t]*" + TYPE_REFERENCE + ")*+[ \\t]*=(?![=>])[ \\t]*";
+    private static final String SOURCE_ASSIGNMENT = "(?:" + ANNOTATED_ASSIGNMENT + "|" + ASSIGNMENT + ")";
+    private static final Pattern ANNOTATED_SPLIT_START = Pattern.compile("(?i)" + ANNOTATED_ASSIGNMENT + "$");
+    private static final Pattern BARE_ANNOTATED_START = Pattern.compile("(?i)^[ \\t]*" + ANNOTATED_ASSIGNMENT);
     private static final String CALL_PREFIX = "(?:new[ \\t]+)?" + REFERENCE + "[ \\t]*(?=\\()";
-    private static final Pattern SOURCE_CREDENTIAL_START = Pattern.compile("(?i)" + ASSIGNMENT
+    private static final Pattern SOURCE_CREDENTIAL_START = Pattern.compile("(?i)" + SOURCE_ASSIGNMENT
             + "(?:" + PYTHON_STRING_PREFIX + "(?=" + TRIPLE_DELIMITER + ")|" + CALL_PREFIX + ")?([\"'`(])");
     private static final Pattern JAVASCRIPT_CREDENTIAL_START = Pattern.compile(
-            "(?i)" + ASSIGNMENT + "(?:" + CALL_PREFIX + ")?([\"'`(])");
+            "(?i)" + SOURCE_ASSIGNMENT + "(?:" + CALL_PREFIX + ")?([\"'`(])");
     private static final String EXPRESSION = REFERENCE + "(?:\\([ \\t]*(?:" + REFERENCE
             + "(?:[ \\t]*,[ \\t]*" + REFERENCE + ")*)?[ \\t]*\\))?";
     private static final Pattern SOURCE_STATEMENT = Pattern.compile(EXPRESSION + "[ \\t]*;[ \\t]*(?://.*)?");
@@ -124,7 +132,9 @@ public final class ReviewPromptRedaction {
     }
 
     private boolean hasSensitiveContinuation(String line, String continuation, TextKind kind) {
-        if (SPLIT_START.matcher(line).find()) {
+        boolean annotatedSplit = !kind.configuration() && ANNOTATED_SPLIT_START.matcher(line).find()
+                && quoteSyntax(line, kind) != QuoteSyntax.YAML;
+        if (SPLIT_START.matcher(line).find() || annotatedSplit) {
             return continuation == null || kind == TextKind.UNSPECIFIED && BARE_SPLIT_START.matcher(line).find()
                     || !isSourceExpression(continuation.strip(), kind);
         }
@@ -160,6 +170,11 @@ public final class ReviewPromptRedaction {
         };
         var result = scanCredential(line, syntax, credentialStart);
         if (result != Redaction.NONE || kind != TextKind.UNSPECIFIED || syntax != QuoteSyntax.YAML) return result;
+        // An annotated source assignment can also look like a bare YAML key in path-free text.
+        if (BARE_ANNOTATED_START.matcher(line).find()) {
+            result = scanCredential(line, QuoteSyntax.SOURCE, SOURCE_CREDENTIAL_START);
+            if (result != Redaction.NONE) return result;
+        }
         // A path-free mapping or array can also be JavaScript with source escapes or a template literal.
         if (line.endsWith("\\")) return scanCredential(line, QuoteSyntax.JAVASCRIPT, QUOTED_START);
         return line.indexOf('`') >= 0 ? scanCredential(line, QuoteSyntax.JAVASCRIPT, TEMPLATE_START) : Redaction.NONE;
@@ -245,10 +260,13 @@ public final class ReviewPromptRedaction {
             if (sensitive && delimiter.length() == 3 && mayContinueAfterTripleLiteral(line, end + 1)) {
                 return Redaction.BLOCK;
             }
-            if (sensitive && delimiter.length() == 1 && (syntax == QuoteSyntax.SOURCE || syntax == QuoteSyntax.JAVASCRIPT)) {
-                var continuation = scanSourceExpression(line, end + 1, syntax);
-                if (continuation == Redaction.BLOCK) return continuation;
-                if (continuation == Redaction.LINE) result = continuation;
+            if (sensitive && (syntax == QuoteSyntax.SOURCE || syntax == QuoteSyntax.JAVASCRIPT)) {
+                if (end - i + 1 > 2 * delimiter.length()) result = Redaction.LINE;
+                if (delimiter.length() == 1) {
+                    var continuation = scanSourceExpression(line, end + 1, syntax);
+                    if (continuation == Redaction.BLOCK) return continuation;
+                    if (continuation == Redaction.LINE) result = continuation;
+                }
             }
             previous = end;
             i = end;
@@ -389,7 +407,7 @@ public final class ReviewPromptRedaction {
         }
         var assignment = CONFIG_ASSIGNMENT.matcher(line);
         if (assignment.find() && !isSourceExpression(assignment.group(1).stripTrailing(), kind)) return true;
-        return (line.indexOf('(') >= 0 || line.indexOf('+') >= 0) && scanCredential(line, kind) == Redaction.LINE;
+        return scanCredential(line, kind) == Redaction.LINE;
     }
 
     private boolean isSourceExpression(String value, TextKind kind) {

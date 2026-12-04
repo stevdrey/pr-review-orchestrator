@@ -1368,6 +1368,28 @@ class OpenAiDeepReviewIntegrationTest {
     }
 
     @Test
+    void masksTypeAnnotatedCredentialAssignmentsInGuidanceAndTheDiff() {
+        var original = input(approveBaseline());
+        String typescript = "const password: string = 'syntheticTypescriptValue';";
+        String kotlin = "val password: String = \"syntheticKotlinValue\"";
+        String runtimeReference = "const token: string = tokenProvider.get();";
+        guidanceFiles = Map.of("AGENTS.md", String.join("\n", typescript, kotlin, "Review arithmetic."));
+        String path = "config/credentials.ts";
+        var diff = List.of(original.diff().getFirst(), addedLine(path, 1, typescript),
+                addedLine(path, 2, runtimeReference), addedLine("config/Credentials.kt", 1, kotlin));
+        var input = new DeepReview.Input(PR, BASE, HEAD, original.expectedVersion(), 0, 1, diff, "");
+
+        assertEquals(COMPLETED, provider(Duration.ofSeconds(3), () -> {}).review(input).status());
+        var sent = JSON.readTree(JSON.readTree(submitted.get()).path("input").asString());
+        assertEquals("[REDACTED]\n[REDACTED]\nReview arithmetic.",
+                sent.path("repository_guidance").path(0).path("text").asString());
+        assertEquals("[REDACTED]", sent.path("diff").path(1).path("text").asString());
+        assertEquals(runtimeReference, sent.path("diff").path(2).path("text").asString());
+        assertEquals("[REDACTED]", sent.path("diff").path(3).path("text").asString());
+        assertFalse(submitted.get().contains("synthetic"));
+    }
+
+    @Test
     void guidanceRequiresExplicitApprovalAtAdmissionAndUnderTheSendFence() {
         guidanceFiles = Map.of("AGENTS.md", "Review arithmetic.");
         var input = input(approveBaseline());
