@@ -78,6 +78,7 @@ public final class ReviewPromptRedaction {
         }
     }
     private enum QuoteSyntax { YAML, JAVASCRIPT, SOURCE, OTHER }
+    private enum Redaction { NONE, LINE, BLOCK }
 
     private final String knownSecret;
 
@@ -145,7 +146,11 @@ public final class ReviewPromptRedaction {
     }
 
     private boolean startsAssignmentBlock(String line, TextKind kind) {
-        if (YAML_BLOCK_START.matcher(line).find()) return true;
+        return scanCredential(line, kind) == Redaction.BLOCK;
+    }
+
+    private Redaction scanCredential(String line, TextKind kind) {
+        if (YAML_BLOCK_START.matcher(line).find()) return Redaction.BLOCK;
         var syntax = quoteSyntax(line, kind);
         var credentialStart = switch (syntax) {
             case YAML -> YAML_CREDENTIAL_START;
@@ -153,11 +158,11 @@ public final class ReviewPromptRedaction {
             case JAVASCRIPT -> JAVASCRIPT_CREDENTIAL_START;
             case OTHER -> QUOTED_START;
         };
-        if (hasMultilineCredential(line, syntax, credentialStart)) return true;
-        if (kind != TextKind.UNSPECIFIED || syntax != QuoteSyntax.YAML) return false;
+        var result = scanCredential(line, syntax, credentialStart);
+        if (result != Redaction.NONE || kind != TextKind.UNSPECIFIED || syntax != QuoteSyntax.YAML) return result;
         // A path-free mapping or array can also be JavaScript with source escapes or a template literal.
-        if (line.endsWith("\\")) return hasMultilineCredential(line, QuoteSyntax.JAVASCRIPT, QUOTED_START);
-        return line.indexOf('`') >= 0 && hasMultilineCredential(line, QuoteSyntax.JAVASCRIPT, TEMPLATE_START);
+        if (line.endsWith("\\")) return scanCredential(line, QuoteSyntax.JAVASCRIPT, QUOTED_START);
+        return line.indexOf('`') >= 0 ? scanCredential(line, QuoteSyntax.JAVASCRIPT, TEMPLATE_START) : Redaction.NONE;
     }
 
     private QuoteSyntax quoteSyntax(String line, TextKind kind) {
@@ -168,18 +173,19 @@ public final class ReviewPromptRedaction {
         return kind.configuration() ? QuoteSyntax.OTHER : QuoteSyntax.SOURCE;
     }
 
-    private boolean hasMultilineCredential(String line, QuoteSyntax syntax, Pattern credentialStart) {
+    private Redaction scanCredential(String line, QuoteSyntax syntax, Pattern credentialStart) {
         var assignments = credentialStart.matcher(line);
         boolean hasAssignment = assignments.find();
         var regexKeywords = REGEX_PREFIX.matcher(line);
         int previous = -1;
         boolean regexKeyword = false;
+        var result = Redaction.NONE;
         for (int i = 0; hasAssignment && i < line.length(); i++) {
             char character = line.charAt(i);
             if (Character.isWhitespace(character)) continue;
             if (syntax == QuoteSyntax.YAML && character == '#'
                     && (i == 0 || Character.isWhitespace(line.charAt(i - 1)))) {
-                return false;
+                return result;
             }
             if (syntax == QuoteSyntax.JAVASCRIPT) {
                 if (Character.isJavaIdentifierStart(character)) {
@@ -193,10 +199,10 @@ public final class ReviewPromptRedaction {
                     continue;
                 }
                 if (character == '/') {
-                    if (line.startsWith("//", i)) return false;
+                    if (line.startsWith("//", i)) return result;
                     if (line.startsWith("/*", i)) {
                         int end = line.indexOf("*/", i + 2);
-                        if (end < 0) return false;
+                        if (end < 0) return result;
                         i = end + 1;
                         continue;
                     }
@@ -215,8 +221,14 @@ public final class ReviewPromptRedaction {
             while (hasAssignment && assignments.start(1) < i) hasAssignment = assignments.find();
             boolean sensitive = hasAssignment && assignments.start(1) == i;
             if (!isQuote(character)) {
-                if (sensitive && (character == '(' ? mayContinueSourceExpression(line, i, syntax)
-                        : startsValueToken(line, i, previous, syntax))) return true;
+                if (sensitive && character == '(') {
+                    var initializer = scanSourceExpression(line, i, syntax);
+                    if (initializer == Redaction.BLOCK) return initializer;
+                    if (initializer == Redaction.LINE) result = initializer;
+                } else if (sensitive && startsValueToken(line, i, previous, syntax)) {
+                    // YAML anchors and tags can introduce a value on a later line.
+                    return Redaction.BLOCK;
+                }
                 previous = i;
                 continue;
             }
@@ -226,17 +238,22 @@ public final class ReviewPromptRedaction {
                 previous = i;
                 continue;
             }
-            if (sensitive && syntax != QuoteSyntax.SOURCE && line.startsWith("\"\"\"", i)) return true;
+            if (sensitive && syntax != QuoteSyntax.SOURCE && line.startsWith("\"\"\"", i)) return Redaction.BLOCK;
             String delimiter = openingDelimiter(line, i, syntax);
             int end = closingQuote(line, i + delimiter.length(), delimiter, syntax == QuoteSyntax.YAML && character == '\'');
-            if (end < 0) return sensitive;
-            if (sensitive && (syntax == QuoteSyntax.SOURCE || syntax == QuoteSyntax.JAVASCRIPT)
-                    && (delimiter.length() == 3 ? mayContinueAfterTripleLiteral(line, end + 1)
-                            : mayContinueSourceExpression(line, end + 1, syntax))) return true;
+            if (end < 0) return sensitive ? Redaction.BLOCK : result;
+            if (sensitive && delimiter.length() == 3 && mayContinueAfterTripleLiteral(line, end + 1)) {
+                return Redaction.BLOCK;
+            }
+            if (sensitive && delimiter.length() == 1 && (syntax == QuoteSyntax.SOURCE || syntax == QuoteSyntax.JAVASCRIPT)) {
+                var continuation = scanSourceExpression(line, end + 1, syntax);
+                if (continuation == Redaction.BLOCK) return continuation;
+                if (continuation == Redaction.LINE) result = continuation;
+            }
             previous = end;
             i = end;
         }
-        return false;
+        return result;
     }
 
     private boolean isQuote(char character) {
@@ -258,9 +275,10 @@ public final class ReviewPromptRedaction {
         return !suffix.isEmpty() && "#;,)]}".indexOf(suffix.charAt(0)) < 0;
     }
 
-    private boolean mayContinueSourceExpression(String line, int offset, QuoteSyntax syntax) {
+    private Redaction scanSourceExpression(String line, int offset, QuoteSyntax syntax) {
         boolean pendingOperand = false;
         int groupDepth = 0;
+        var result = Redaction.NONE;
         for (int i = offset; i < line.length(); i++) {
             char character = line.charAt(i);
             if (Character.isWhitespace(character)) continue;
@@ -283,24 +301,25 @@ public final class ReviewPromptRedaction {
             if (opensGroup) {
                 groupDepth++;
             } else if (")]}".indexOf(character) >= 0) {
-                if (groupDepth == 0) return false;
+                if (groupDepth == 0) break;
                 groupDepth--;
             } else if (groupDepth == 0 && (character == ';' || character == ',')) {
-                return false;
+                break;
             }
             if (isQuote(character)) {
                 String delimiter = openingDelimiter(line, i, syntax);
                 int end = closingQuote(line, i + delimiter.length(), delimiter, false);
-                if (end < 0) return pendingOperand || groupDepth > 0;
+                if (end < 0) break;
+                result = Redaction.LINE;
                 i = end;
             } else if (line.startsWith("++", i) || line.startsWith("+=", i)) {
                 pendingOperand = false;
                 i++;
                 continue;
             }
-            pendingOperand = character == '+' || character == '\\' || opensGroup;
+            pendingOperand = character == '+' || character == '\\' || character == ',' || opensGroup;
         }
-        return pendingOperand || groupDepth > 0;
+        return pendingOperand || groupDepth > 0 ? Redaction.BLOCK : result;
     }
 
     private boolean startsValueToken(String line, int offset, int previous, QuoteSyntax syntax) {
@@ -369,7 +388,8 @@ public final class ReviewPromptRedaction {
             return true;
         }
         var assignment = CONFIG_ASSIGNMENT.matcher(line);
-        return assignment.find() && !isSourceExpression(assignment.group(1).stripTrailing(), kind);
+        if (assignment.find() && !isSourceExpression(assignment.group(1).stripTrailing(), kind)) return true;
+        return (line.indexOf('(') >= 0 || line.indexOf('+') >= 0) && scanCredential(line, kind) == Redaction.LINE;
     }
 
     private boolean isSourceExpression(String value, TextKind kind) {

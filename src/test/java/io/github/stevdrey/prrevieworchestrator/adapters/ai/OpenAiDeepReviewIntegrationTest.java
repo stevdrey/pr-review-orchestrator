@@ -1344,6 +1344,30 @@ class OpenAiDeepReviewIntegrationTest {
     }
 
     @Test
+    void masksCompletedCredentialInitializerArgumentsAndPreservesNearbyText() {
+        var original = input(approveBaseline());
+        String javaAssignment = "String password = String.valueOf(\"syntheticJavaArgument\");";
+        String jsAssignment = "const password = decode('syntheticJsArgument');";
+        guidanceFiles = Map.of("AGENTS.md", String.join("\n", javaAssignment, jsAssignment, "Review arithmetic."));
+        String path = "config/Credentials.java";
+        String runtimeReference = "String token = tokenProvider.issue(scope);";
+        var diff = List.of(original.diff().getFirst(), addedLine(path, 1, javaAssignment),
+                addedLine(path, 2, runtimeReference), addedLine("config/credentials.js", 1, jsAssignment),
+                addedLine("config/credentials.js", 2, "computeTotal();"));
+        var input = new DeepReview.Input(PR, BASE, HEAD, original.expectedVersion(), 0, 1, diff, "");
+
+        assertEquals(COMPLETED, provider(Duration.ofSeconds(3), () -> {}).review(input).status());
+        var sent = JSON.readTree(JSON.readTree(submitted.get()).path("input").asString());
+        assertEquals("[REDACTED]\n[REDACTED]\nReview arithmetic.",
+                sent.path("repository_guidance").path(0).path("text").asString());
+        assertEquals("[REDACTED]", sent.path("diff").path(1).path("text").asString());
+        assertEquals(runtimeReference, sent.path("diff").path(2).path("text").asString());
+        assertEquals("[REDACTED]", sent.path("diff").path(3).path("text").asString());
+        assertEquals("computeTotal();", sent.path("diff").path(4).path("text").asString());
+        assertFalse(submitted.get().contains("synthetic"));
+    }
+
+    @Test
     void guidanceRequiresExplicitApprovalAtAdmissionAndUnderTheSendFence() {
         guidanceFiles = Map.of("AGENTS.md", "Review arithmetic.");
         var input = input(approveBaseline());
