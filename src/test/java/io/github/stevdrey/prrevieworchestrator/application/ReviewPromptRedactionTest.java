@@ -73,6 +73,8 @@ class ReviewPromptRedactionTest {
         "String password = new String(\n\"syntheticCallArgument\");",
         "String password = (\n\"syntheticCallArgument\");",
         "const token: string = decode(\n'syntheticTypedArgument');",
+        "const password = prefix +\n'syntheticReferenceTail';",
+        "String password = config.prefix + /* join */\n\"syntheticReferenceTail\";",
         "val password: String =\n\"syntheticTypedContinuation\"",
         "password: str = r'''\nsyntheticTypedContinuation\n'''",
         "const settings = { password: decode(/* not a closer: ) */\n'syntheticCallArgument') };"
@@ -100,6 +102,8 @@ class ReviewPromptRedactionTest {
         "String password = \"\" + \"syntheticInlineArgument\";",
         "const password = decode('syntheticInlineArgument');",
         "const password: string = 'syntheticAnnotatedValue';",
+        "String password = prefix + \"syntheticReferenceTail\";",
+        "const password: string = prefix + decode('syntheticReferenceTail');",
         "val password: String? = \"syntheticAnnotatedValue\"",
         "const token: Box<string[]> | undefined = decode('syntheticAnnotatedValue');",
         "const password = 'closed'; // + in a comment",
@@ -137,6 +141,12 @@ class ReviewPromptRedactionTest {
         "String password = String.valueOf(runtimePassword);",
         "const password = decode(credentialProvider.get());",
         "const token: string = tokenProvider.get();",
+        "String password = prefix + tokenProvider.get();",
+        "token = prefix + tokenProvider.get();",
+        "const options = { password: prefix + runtimePassword, display: 'Review arithmetic' };",
+        "const password = prefix + /[']/.source;",
+        "const password = /['\"]/g.source;",
+        "const handler = password => render('Review arithmetic');",
         "const token: string =\n    tokenProvider.get();",
         "val token: String? = tokenProvider.get()",
         "note: \"Example const password: string = 'sample';\"",
@@ -155,6 +165,7 @@ class ReviewPromptRedactionTest {
     @ValueSource(strings = {".env.production", "service/settings.properties", "service/config.yaml"})
     void masksConfigurationValuesThatResembleSourceStatements(String path) {
         assertTrue(redaction.containsSecretInFile(path, "password=fixture(value);"));
+        assertTrue(redaction.containsSecretInFile(path, "password=prefix + provider.get();"));
         assertTrue(redaction.hasSensitiveContinuation(path, "password =", "    fixture(value);"));
     }
 

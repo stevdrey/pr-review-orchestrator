@@ -1389,6 +1389,32 @@ class OpenAiDeepReviewIntegrationTest {
         assertFalse(submitted.get().contains("synthetic"));
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void masksReferenceFirstCredentialInitializersInGuidanceAndTheDiff(boolean multiline) {
+        var original = input(approveBaseline());
+        String assignment = multiline ? "const password = prefix +"
+                : "String password = prefix + \"syntheticReferenceValue\";";
+        String continuation = "'syntheticReferenceValue';";
+        String guidance = multiline ? assignment + "\n" + continuation : assignment + "\nReview arithmetic.";
+        guidanceFiles = Map.of("AGENTS.md", guidance);
+        String path = multiline ? "config/credentials.ts" : "config/Credentials.java";
+        String runtimeReference = "const token: string = prefix + tokenProvider.get();";
+        var diff = new java.util.ArrayList<>(List.of(original.diff().getFirst(), addedLine(path, 1, assignment),
+                addedLine("src/client.ts", 1, runtimeReference)));
+        if (multiline) diff.add(addedLine(path, 2, continuation));
+        var input = new DeepReview.Input(PR, BASE, HEAD, original.expectedVersion(), 0, 1, diff, "");
+
+        assertEquals(COMPLETED, provider(Duration.ofSeconds(3), () -> {}).review(input).status());
+        var sent = JSON.readTree(JSON.readTree(submitted.get()).path("input").asString());
+        assertEquals(multiline ? "[REDACTED]" : "[REDACTED]\nReview arithmetic.",
+                sent.path("repository_guidance").path(0).path("text").asString());
+        assertEquals("[REDACTED]", sent.path("diff").path(1).path("text").asString());
+        assertEquals(runtimeReference, sent.path("diff").path(2).path("text").asString());
+        if (multiline) assertEquals("[REDACTED]", sent.path("diff").path(3).path("text").asString());
+        assertFalse(submitted.get().contains("synthetic"));
+    }
+
     @Test
     void guidanceRequiresExplicitApprovalAtAdmissionAndUnderTheSendFence() {
         guidanceFiles = Map.of("AGENTS.md", "Review arithmetic.");
