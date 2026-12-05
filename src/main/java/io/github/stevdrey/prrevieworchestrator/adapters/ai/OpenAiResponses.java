@@ -205,9 +205,11 @@ final class OpenAiResponses {
             if (!"output_text".equals(message.path("type").asString()) || !message.path("text").isString()) {
                 return failed(INVALID_RESPONSE, id, usage);
             }
-            var findings = OpenAiReviewOutput.parse(message.path("text").asString(), prepared.headSha(), prepared.evidence());
-            if (findings.stream().anyMatch(finding -> redaction.containsSecret(finding.summary())
-                    || redaction.containsSecret(finding.evidence()))) return failed(INVALID_RESPONSE, id, usage);
+            var findings = OpenAiReviewOutput.parse(message.path("text").asString(), prepared.headSha(),
+                    prepared.evidence(), redaction::containsSecretInFile);
+            if (findings.stream().anyMatch(finding -> redaction.containsSecret(finding.summary()))) {
+                return failed(INVALID_RESPONSE, id, usage);
+            }
             if (prepared.hiddenChanges() && findings.isEmpty()) return failed(INCOMPLETE, id, usage);
             if (!usage.complete()) return failed(USAGE_UNAVAILABLE, id, usage);
             return new Observation(COMPLETED, id, findings, usage, Outcome.SUCCEEDED, Reason.COMPLETED);

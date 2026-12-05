@@ -6,6 +6,7 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.function.BiPredicate;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import tools.jackson.core.StreamReadFeature;
@@ -55,6 +56,11 @@ final class OpenAiReviewOutput {
     private OpenAiReviewOutput() {}
 
     static List<DeepReview.Finding> parse(String content, String headSha, List<DeepReview.DiffLine> evidenceLines) {
+        return parse(content, headSha, evidenceLines, (path, excerpt) -> false);
+    }
+
+    static List<DeepReview.Finding> parse(String content, String headSha, List<DeepReview.DiffLine> evidenceLines,
+            BiPredicate<String, String> sensitiveEvidence) {
         var root = JSON.readTree(content);
         fields(root, Set.of("head_sha", "findings"));
         var findings = root.path("findings");
@@ -70,14 +76,20 @@ final class OpenAiReviewOutput {
             var location = location(item.path("location"));
             String evidence = string(item.path("evidence"), 400);
             if (location == null) {
-                if (diff.values().stream().noneMatch(line -> line.text().contains(evidence))) throw invalid();
+                if (diff.values().stream().noneMatch(line -> matchesEvidence(line, evidence, sensitiveEvidence))) {
+                    throw invalid();
+                }
             } else {
                 var line = diff.get(location);
-                if (line == null || !line.text().contains(evidence)) throw invalid();
+                if (line == null || !matchesEvidence(line, evidence, sensitiveEvidence)) throw invalid();
             }
             result.add(new DeepReview.Finding(severity, location, string(item.path("summary"), 800), evidence));
         }
         return List.copyOf(result);
+    }
+
+    private static boolean matchesEvidence(DeepReview.DiffLine line, String evidence, BiPredicate<String, String> sensitive) {
+        return line.text().contains(evidence) && !sensitive.test(line.location().path(), evidence);
     }
 
     private static DeepReview.Location location(JsonNode node) {

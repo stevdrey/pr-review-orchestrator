@@ -1416,6 +1416,48 @@ class OpenAiDeepReviewIntegrationTest {
     }
 
     @Test
+    void masksLeadingOperatorContinuationInGuidanceAndTheDiff() {
+        var original = input(approveBaseline());
+        String assignment = "String password = prefix";
+        String continuation = "    + \"syntheticLeadingOperatorValue\";";
+        guidanceFiles = Map.of("AGENTS.md", assignment + "\n" + continuation);
+        String path = "src/Credentials.java";
+        var diff = List.of(original.diff().getFirst(), addedLine(path, 1, assignment), addedLine(path, 2, continuation));
+        var input = new DeepReview.Input(PR, BASE, HEAD, original.expectedVersion(), 0, 1, diff, "");
+
+        assertEquals(COMPLETED, provider(Duration.ofSeconds(3), () -> {}).review(input).status());
+        var sent = JSON.readTree(JSON.readTree(submitted.get()).path("input").asString());
+        assertEquals("[REDACTED]", sent.path("repository_guidance").path(0).path("text").asString());
+        assertEquals("[REDACTED]", sent.path("diff").path(1).path("text").asString());
+        assertEquals("[REDACTED]", sent.path("diff").path(2).path("text").asString());
+        assertFalse(submitted.get().contains("syntheticLeadingOperatorValue"));
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "src/client.py, token = credential_provider.issue(), false",
+        "src/client.py, token = credential_provider.issue(), true",
+        "src/client.ts, token = tokenProvider.issue(), false",
+        "src/client.ts, token = tokenProvider.issue(), true"
+    })
+    void acceptsRuntimeCredentialEvidenceWithItsSourcePath(String path, String reference, boolean general) {
+        var original = input(approveBaseline());
+        var input = new DeepReview.Input(PR, BASE, HEAD, original.expectedVersion(), 0, 1,
+                List.of(addedLine(path, 7, reference)), "");
+        String location = "{\"path\":\"src/Example.java\",\"side\":\"RIGHT\",\"line\":7}";
+        responseBody = output(HEAD, FINDING.replace(location, general ? "null" : location.replace("src/Example.java", path))
+                .replace("total / count", reference)
+                .replace("Validate the divisor before dividing.", "Check the provider error handling."));
+
+        var result = provider(Duration.ofSeconds(3), () -> {}).review(input);
+
+        assertEquals(COMPLETED, result.status());
+        assertEquals(reference, result.findings().getFirst().evidence());
+        assertEquals(general ? null : input.diff().getFirst().location(), result.findings().getFirst().location());
+        assertTrue(submitted.get().contains(reference));
+    }
+
+    @Test
     void guidanceRequiresExplicitApprovalAtAdmissionAndUnderTheSendFence() {
         guidanceFiles = Map.of("AGENTS.md", "Review arithmetic.");
         var input = input(approveBaseline());

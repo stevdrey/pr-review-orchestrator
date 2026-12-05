@@ -64,6 +64,7 @@ public final class ReviewPromptRedaction {
     private static final String REFERENCE_EXPRESSION = EXPRESSION + "(?:[ \\t]*\\+[ \\t]*" + EXPRESSION + ")*+";
     private static final Pattern SOURCE_STATEMENT = Pattern.compile(REFERENCE_EXPRESSION + "[ \\t]*;[ \\t]*(?://.*)?");
     private static final Pattern SOURCE_EXPRESSION = Pattern.compile(REFERENCE_EXPRESSION);
+    private static final Pattern LEADING_OPERATOR = Pattern.compile("[ \\t]*(?:\\+(?![+=])|-(?![-=])|\\|\\||&&|\\?\\?|[?:])");
     private static final Pattern YAML_FILE = Pattern.compile("(?i)\\.ya?ml$");
     private static final Pattern CONFIG_FILE = Pattern.compile(
             "(?i)(?:^|/)\\.env(?:\\.[^/]+)?$|\\.(?:env|properties|ini|json)$");
@@ -136,6 +137,13 @@ public final class ReviewPromptRedaction {
             return continuation == null || kind == TextKind.UNSPECIFIED && BARE_SPLIT_START.matcher(line).find()
                     || !isSourceExpression(continuation.strip(), kind);
         }
+        if (!kind.configuration() && continuation != null) {
+            var operator = LEADING_OPERATOR.matcher(continuation);
+            // A terminated expression made entirely of runtime references adds no literal.
+            if (operator.lookingAt()
+                    && !SOURCE_STATEMENT.matcher(continuation.substring(operator.end()).strip()).matches()
+                    && scanCredential(line, kind, true) == Redaction.BLOCK) return true;
+        }
         if (kind.source()) return false;
         var assignment = CONFIG_ASSIGNMENT.matcher(line);
         if (!assignment.find() || isSourceExpression(assignment.group(1).stripTrailing(), kind)) return false;
@@ -158,6 +166,10 @@ public final class ReviewPromptRedaction {
     }
 
     private Redaction scanCredential(String line, TextKind kind) {
+        return scanCredential(line, kind, false);
+    }
+
+    private Redaction scanCredential(String line, TextKind kind, boolean leadingOperatorFollows) {
         if (YAML_BLOCK_START.matcher(line).find()) return Redaction.BLOCK;
         var syntax = quoteSyntax(line, kind);
         var credentialStart = switch (syntax) {
@@ -165,16 +177,17 @@ public final class ReviewPromptRedaction {
             case SOURCE, JAVASCRIPT -> SOURCE_CREDENTIAL_START;
             case OTHER -> QUOTED_START;
         };
-        var result = scanCredential(line, syntax, credentialStart);
+        var result = scanCredential(line, syntax, credentialStart, leadingOperatorFollows);
         if (result != Redaction.NONE || kind != TextKind.UNSPECIFIED || syntax != QuoteSyntax.YAML) return result;
         // An annotated source assignment can also look like a bare YAML key in path-free text.
         if (BARE_ANNOTATED_START.matcher(line).find()) {
-            result = scanCredential(line, QuoteSyntax.SOURCE, SOURCE_CREDENTIAL_START);
+            result = scanCredential(line, QuoteSyntax.SOURCE, SOURCE_CREDENTIAL_START, leadingOperatorFollows);
             if (result != Redaction.NONE) return result;
         }
         // A path-free mapping or array can also be JavaScript with source escapes or a template literal.
-        if (line.endsWith("\\")) return scanCredential(line, QuoteSyntax.JAVASCRIPT, QUOTED_START);
-        return line.indexOf('`') >= 0 ? scanCredential(line, QuoteSyntax.JAVASCRIPT, TEMPLATE_START) : Redaction.NONE;
+        if (line.endsWith("\\")) return scanCredential(line, QuoteSyntax.JAVASCRIPT, QUOTED_START, leadingOperatorFollows);
+        return line.indexOf('`') >= 0
+                ? scanCredential(line, QuoteSyntax.JAVASCRIPT, TEMPLATE_START, leadingOperatorFollows) : Redaction.NONE;
     }
 
     private QuoteSyntax quoteSyntax(String line, TextKind kind) {
@@ -185,7 +198,7 @@ public final class ReviewPromptRedaction {
         return kind.configuration() ? QuoteSyntax.OTHER : QuoteSyntax.SOURCE;
     }
 
-    private Redaction scanCredential(String line, QuoteSyntax syntax, Pattern credentialStart) {
+    private Redaction scanCredential(String line, QuoteSyntax syntax, Pattern credentialStart, boolean leadingOperatorFollows) {
         var assignments = credentialStart.matcher(line);
         boolean hasAssignment = assignments.find();
         var regexKeywords = REGEX_PREFIX.matcher(line);
@@ -205,7 +218,7 @@ public final class ReviewPromptRedaction {
             while (hasAssignment && assignments.start(1) < i) hasAssignment = assignments.find();
             boolean sensitive = hasAssignment && assignments.start(1) == i;
             if (sensitive && source) {
-                var initializer = scanSourceExpression(line, i, syntax);
+                var initializer = scanSourceExpression(line, i, syntax, leadingOperatorFollows);
                 if (initializer == Redaction.BLOCK) return initializer;
                 if (initializer == Redaction.LINE) result = initializer;
             }
@@ -283,7 +296,7 @@ public final class ReviewPromptRedaction {
         return !suffix.isEmpty() && "#;,)]}".indexOf(suffix.charAt(0)) < 0;
     }
 
-    private Redaction scanSourceExpression(String line, int offset, QuoteSyntax syntax) {
+    private Redaction scanSourceExpression(String line, int offset, QuoteSyntax syntax, boolean leadingOperatorFollows) {
         boolean pendingOperand = true;
         int groupDepth = 0;
         boolean leadingTriple = syntax == QuoteSyntax.SOURCE
@@ -311,10 +324,10 @@ public final class ReviewPromptRedaction {
             if (opensGroup) {
                 groupDepth++;
             } else if (")]}".indexOf(character) >= 0) {
-                if (groupDepth == 0) break;
+                if (groupDepth == 0) return pendingOperand ? Redaction.BLOCK : result;
                 groupDepth--;
             } else if (groupDepth == 0 && (character == ';' || character == ',')) {
-                break;
+                return pendingOperand ? Redaction.BLOCK : result;
             }
             if (isQuote(character)) {
                 String delimiter = openingDelimiter(line, i, syntax);
@@ -331,7 +344,7 @@ public final class ReviewPromptRedaction {
             }
             pendingOperand = "+\\,:?&|".indexOf(character) >= 0 || opensGroup;
         }
-        return pendingOperand || groupDepth > 0 ? Redaction.BLOCK : result;
+        return pendingOperand || groupDepth > 0 || leadingOperatorFollows ? Redaction.BLOCK : result;
     }
 
     private boolean startsValueToken(String line, int offset, int previous, QuoteSyntax syntax) {
