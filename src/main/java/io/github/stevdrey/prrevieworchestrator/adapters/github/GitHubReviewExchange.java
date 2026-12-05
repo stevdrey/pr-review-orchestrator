@@ -31,7 +31,22 @@ final class GitHubReviewExchange {
     }
 
     JsonNode exchange(InstallationToken token, String path, String method, String body) {
-        var request = HttpRequest.newBuilder(api.resolve(path)).timeout(DEADLINE)
+        return exchange(token, path, method, body, DEADLINE, RESPONSE_LIMIT);
+    }
+
+    JsonNode read(InstallationToken token, String path, long deadline, int limit) {
+        long remaining = deadline - System.nanoTime();
+        if (remaining <= 0) throw new ReviewRequestFailure(REMOTE_UNAVAILABLE);
+        try {
+            return exchange(token, path, "GET", null, Duration.ofNanos(Math.min(remaining, DEADLINE.toNanos())), limit);
+        } catch (RuntimeException failure) {
+            throw new ReviewRequestFailure(REMOTE_UNAVAILABLE);
+        }
+    }
+
+    private JsonNode exchange(InstallationToken token, String path, String method, String body,
+            Duration timeout, int limit) {
+        var request = HttpRequest.newBuilder(api.resolve(path)).timeout(timeout)
                 .header("Authorization", token.authorizationHeader())
                 .header("Accept", "application/vnd.github+json")
                 .header("X-GitHub-Api-Version", "2026-03-10")
@@ -40,11 +55,11 @@ final class GitHubReviewExchange {
             request.header("Content-Type", "application/json").method(method, HttpRequest.BodyPublishers.ofString(body));
         }
         var exchange = http.sendAsync(request.build(), info -> info.statusCode() == 200
-                ? new GitHubInstallationTokens.BoundedBody(RESPONSE_LIMIT)
+                ? new GitHubInstallationTokens.BoundedBody(limit)
                 : HttpResponse.BodySubscribers.replacing(""));
         boolean rejected = false;
         try {
-            var response = exchange.get(DEADLINE.toMillis(), TimeUnit.MILLISECONDS);
+            var response = exchange.get(timeout.toNanos(), TimeUnit.NANOSECONDS);
             if (response.statusCode() == 200) return json.readTree(response.body());
             // A definitive client error on a write proves GitHub did not apply it.
             int status = response.statusCode();

@@ -3,6 +3,8 @@ package io.github.stevdrey.prrevieworchestrator.ports;
 import io.github.stevdrey.prrevieworchestrator.domain.DeepReview;
 import io.github.stevdrey.prrevieworchestrator.domain.ProviderUsage;
 import io.github.stevdrey.prrevieworchestrator.domain.PullRequestId;
+import io.github.stevdrey.prrevieworchestrator.domain.ReviewGuidance;
+import io.github.stevdrey.prrevieworchestrator.domain.ReviewRequestFailure;
 import java.time.Duration;
 
 /** Trusted deployment integration. Both checks must be bounded and fail closed. */
@@ -12,6 +14,17 @@ public interface DeepReviewAuthority {
      * secret-free input to the scoped billing project. Verify model entitlement and configured pricing.
      */
     void requireApproved(DeepReview.Input input, ProviderUsage.Attribution attribution);
+
+    /**
+     * Verify approval for these exact sanitized excerpts and their source commit, scoped to the
+     * same input and billing project. Existing integrations deny repository guidance by default.
+     */
+    default void requireGuidanceApproved(DeepReview.Input input, ReviewGuidance guidance,
+            ProviderUsage.Attribution attribution) {
+        if (!guidance.excerpts().isEmpty()) {
+            throw new ReviewRequestFailure(ReviewRequestFailure.Code.POLICY_DENIED);
+        }
+    }
 
     /**
      * Read authoritative PR state using scoped GitHub credentials. Return the observed identities

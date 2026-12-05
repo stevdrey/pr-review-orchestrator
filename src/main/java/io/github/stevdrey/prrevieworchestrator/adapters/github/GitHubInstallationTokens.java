@@ -75,7 +75,7 @@ public final class GitHubInstallationTokens {
         return issue(scope, Map.of("metadata", "read", "contents", "write"), true);
     }
 
-    InstallationToken issueForManagedBranchRead(RepositoryScope scope) {
+    InstallationToken issueNamedContentsRead(RepositoryScope scope) {
         return issue(scope, GitHubReadOperation.CONTENTS.permissions(), true);
     }
 

@@ -1,0 +1,5 @@
+[
+  {"prefix": "", "skill": "review-pr"},
+  {"prefix": "src/main/java/io/github/stevdrey/prrevieworchestrator/domain", "skill": "review-orchestration-policy"},
+  {"prefix": "src/main/java/io/github/stevdrey/prrevieworchestrator/adapters/github/webhook", "skill": "webhook-security"}
+]

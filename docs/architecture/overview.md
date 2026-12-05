@@ -47,7 +47,7 @@ The [managed review branch pilot](../development/managed-review-branch.md) coord
 
 ## Isolation
 
-Installation/repository boundaries are explicit. Scope tokens by action; never store personal access tokens as plaintext or expose them to AI workers. Any future multi-tenant SaaS model must specify isolation in a new ADR before implementation.
+Installation/repository boundaries are explicit. Scope tokens by action; never store personal access tokens as plaintext or expose them to AI workers. Deep-review guidance is read from the destination repository at the exact base SHA. Fixed provider instructions and deterministic Java gates take precedence over repository text. See [ADR 0011](../adr/0011-repository-review-guidance.md). Any future multi-tenant SaaS model must specify isolation in a new ADR before implementation.
 
 ## Further reading
 

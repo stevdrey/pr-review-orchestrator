@@ -14,6 +14,7 @@ ADRs capture persistent architectural intent. **Accepted** means the decision is
 | [0008](0008-scoped-mcp-tools.md) | Scoped MCP tool sessions and local command approval | Accepted for private deployments. |
 | [0009](0009-versioned-repository-review-policy.md) | Versioned repository review policy and local operator controls | Accepted for the local operator boundary. |
 | [0010](0010-managed-review-branch.md) | Managed review branch and durable head-change exclusion | Accepted for the isolated pilot. |
+| [0011](0011-repository-review-guidance.md) | Base-pinned repository review guidance and egress approval | Accepted for opt-in deep review. |
 
 ## Writing a new ADR
 

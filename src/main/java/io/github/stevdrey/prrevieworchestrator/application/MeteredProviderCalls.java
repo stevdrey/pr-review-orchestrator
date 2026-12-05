@@ -33,12 +33,16 @@ public final class MeteredProviderCalls {
     /** The report is empty on replay, but the exact attempt's settled outcome still applies. */
     public record Dispatch(Outcome outcome, Optional<Report> report) {}
 
+    /** Read a previously admitted attempt without obtaining a permit or changing its usage. */
+    public Outcome replayOutcome(Attempt attempt) {
+        return budget.outcome(attempt).filter(Outcome::terminal)
+                .orElseThrow(() -> new Failure(Failure.Code.OUTCOME_UNKNOWN));
+    }
+
     public Dispatch dispatchWithOutcome(Attempt attempt, Supplier<Report> call) {
         Objects.requireNonNull(call);
         if (!budget.reserveForDispatch(attempt)) {
-            var outcome = budget.outcome(attempt).filter(Outcome::terminal)
-                    .orElseThrow(() -> new Failure(Failure.Code.OUTCOME_UNKNOWN));
-            return new Dispatch(outcome, Optional.empty());
+            return new Dispatch(replayOutcome(attempt), Optional.empty());
         }
 
         Report report;
