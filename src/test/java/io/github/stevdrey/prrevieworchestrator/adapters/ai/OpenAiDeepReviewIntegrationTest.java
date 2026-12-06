@@ -1508,6 +1508,47 @@ class OpenAiDeepReviewIntegrationTest {
     }
 
     @Test
+    void masksChainedCredentialInitializerInGuidanceAndTheDiff() {
+        var original = input(approveBaseline());
+        String assignment = "String password = new StringBuilder()";
+        String continuation = "    .append(\"syntheticChainedCredential\").toString();";
+        guidanceFiles = Map.of("AGENTS.md", assignment + "\n" + continuation);
+        String path = "src/Credentials.java";
+        String safePath = "src/Client.java";
+        String runtime = "    .append(runtimeToken).toString();";
+        var diff = List.of(original.diff().getFirst(), addedLine(path, 1, assignment), addedLine(path, 2, continuation),
+                addedLine(safePath, 1, assignment), addedLine(safePath, 2, runtime));
+        var input = new DeepReview.Input(PR, BASE, HEAD, original.expectedVersion(), 0, 1, diff, "");
+
+        assertEquals(COMPLETED, provider(Duration.ofSeconds(3), () -> {}).review(input).status());
+        var sent = JSON.readTree(JSON.readTree(submitted.get()).path("input").asString());
+        assertEquals("[REDACTED]", sent.path("repository_guidance").path(0).path("text").asString());
+        assertEquals("[REDACTED]", sent.path("diff").path(1).path("text").asString());
+        assertEquals("[REDACTED]", sent.path("diff").path(2).path("text").asString());
+        assertEquals(runtime, sent.path("diff").path(4).path("text").asString());
+        assertFalse(submitted.get().contains("syntheticChainedCredential"));
+    }
+
+    @Test
+    void masksYamlPlainCredentialContinuationAfterBlankLinesInGuidanceAndTheDiff() {
+        var original = input(approveBaseline());
+        String assignment = "password: first";
+        String continuation = "  syntheticYamlCredential";
+        guidanceFiles = Map.of("AGENTS.md", assignment + "\n\n" + continuation);
+        String path = "config/settings.yaml";
+        var diff = List.of(original.diff().getFirst(), addedLine(path, 1, assignment),
+                addedLine(path, 2, ""), addedLine(path, 3, continuation));
+        var input = new DeepReview.Input(PR, BASE, HEAD, original.expectedVersion(), 0, 1, diff, "");
+
+        assertEquals(COMPLETED, provider(Duration.ofSeconds(3), () -> {}).review(input).status());
+        var sent = JSON.readTree(JSON.readTree(submitted.get()).path("input").asString());
+        assertEquals("[REDACTED]", sent.path("repository_guidance").path(0).path("text").asString());
+        assertEquals("[REDACTED]", sent.path("diff").path(1).path("text").asString());
+        assertEquals("[REDACTED]", sent.path("diff").path(3).path("text").asString());
+        assertFalse(submitted.get().contains("syntheticYamlCredential"));
+    }
+
+    @Test
     void guidanceRequiresExplicitApprovalAtAdmissionAndUnderTheSendFence() {
         guidanceFiles = Map.of("AGENTS.md", "Review arithmetic.");
         var input = input(approveBaseline());

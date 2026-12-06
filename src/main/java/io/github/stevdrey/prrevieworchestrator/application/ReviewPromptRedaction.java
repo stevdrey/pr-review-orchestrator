@@ -66,8 +66,14 @@ public final class ReviewPromptRedaction {
     private static final String REFERENCE_EXPRESSION = EXPRESSION + "(?:[ \\t]*\\+[ \\t]*" + EXPRESSION + ")*+";
     private static final Pattern SOURCE_STATEMENT = Pattern.compile(REFERENCE_EXPRESSION + "[ \\t]*;[ \\t]*(?://.*)?");
     private static final Pattern SOURCE_EXPRESSION = Pattern.compile(REFERENCE_EXPRESSION);
-    private static final Pattern REFERENCE_CONTINUATION = Pattern.compile(REFERENCE_EXPRESSION + "[ \\t]*(?://.*)?");
-    private static final Pattern LEADING_OPERATOR = Pattern.compile("[ \\t]*(?:\\+(?![+=])|-(?![-=])|\\|\\||&&|\\?\\?|[?:])");
+    private static final String CONTINUATION_END = "[ \\t]*(;)?[ \\t]*(?://.*)?";
+    private static final Pattern REFERENCE_CONTINUATION = Pattern.compile(REFERENCE_EXPRESSION + CONTINUATION_END);
+    private static final String CHAIN_MEMBER = IDENTIFIER + "(?:\\([ \\t]*(?:" + EXPRESSION
+            + "(?:[ \\t]*,[ \\t]*" + EXPRESSION + ")*)?[ \\t]*\\))?";
+    private static final Pattern METHOD_CONTINUATION = Pattern.compile(CHAIN_MEMBER
+            + "(?:[ \\t]*(?:\\?\\.|\\.)[ \\t]*" + CHAIN_MEMBER + ")*+" + CONTINUATION_END);
+    private static final Pattern LEADING_OPERATOR = Pattern.compile("[ \\t]*(?:(\\?\\.|\\.)(?=[ \\t]*" + IDENTIFIER
+            + ")|\\+(?![+=])|-(?![-=])|\\|\\||&&|\\?\\?|[?:])");
     private static final Pattern YAML_FILE = Pattern.compile("(?i)\\.ya?ml$");
     private static final Pattern CONFIG_FILE = Pattern.compile(
             "(?i)(?:^|/)\\.env(?:\\.[^/]+)?$|\\.(?:env|properties|ini|json)$");
@@ -163,8 +169,19 @@ public final class ReviewPromptRedaction {
             // The quote scan handles continuations of triple-quoted values.
             return false;
         }
+        int valueIndentation = indentation(line);
+        if (quoteSyntax(line, kind) == QuoteSyntax.YAML) {
+            // A sequence indicator precedes the mapping key, whose column determines scalar indentation.
+            if (line.startsWith("- ", valueIndentation) || line.startsWith("-\t", valueIndentation)) {
+                int afterIndicator = valueIndentation + 1;
+                valueIndentation = afterIndicator + indentation(line.substring(afterIndicator));
+            }
+            for (int offset = 2; continuation != null && continuation.isBlank(); offset++) {
+                continuation = followingLines.apply(offset);
+            }
+        }
         return line.stripTrailing().endsWith("\\") || continuation != null
-                && !continuation.isBlank() && indentation(continuation) > indentation(line);
+                && !continuation.isBlank() && indentation(continuation) > valueIndentation;
     }
 
     private boolean hasSensitiveOperatorContinuation(IntFunction<String> followingLines, QuoteSyntax syntax,
@@ -184,9 +201,10 @@ public final class ReviewPromptRedaction {
             var operator = LEADING_OPERATOR.matcher(text);
             if (!operator.lookingAt()) return false;
             String operand = text.substring(operator.end()).strip();
-            if (SOURCE_STATEMENT.matcher(operand).matches()) return false;
-            // A semicolon-free runtime operand can be followed by another leading operator.
-            if (!REFERENCE_CONTINUATION.matcher(operand).matches()) return true;
+            var runtime = (operator.group(1) == null ? REFERENCE_CONTINUATION : METHOD_CONTINUATION).matcher(operand);
+            if (!runtime.matches()) return true;
+            if (runtime.group(1) != null) return false;
+            // Keep scanning chains of runtime references until the expression ends.
         }
     }
 
