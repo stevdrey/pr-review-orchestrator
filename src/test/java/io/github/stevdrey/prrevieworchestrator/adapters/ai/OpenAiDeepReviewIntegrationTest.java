@@ -1572,6 +1572,28 @@ class OpenAiDeepReviewIntegrationTest {
         assertFalse(submitted.get().contains("syntheticDeferred"));
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"src/settings.ts", "src/Settings.java", "src/settings.js"})
+    void preservesNonCredentialSourceInGuidanceAndTheDiff(String path) {
+        var source = switch (path) {
+            case "src/settings.ts" -> List.of("declare const password:", "    ReadonlyArray<string>;");
+            case "src/Settings.java" -> List.of("// Display password:", "return result;");
+            default -> List.of("const settings = { password:", "    tokenProvider.get(), enabled: true };");
+        };
+        String guidance = String.join("\n", source);
+        guidanceFiles = Map.of("AGENTS.md", guidance);
+        var original = input(approveBaseline());
+        var diff = List.of(addedLine(path, 1, source.get(0)), addedLine(path, 2, source.get(1)));
+        var input = new DeepReview.Input(PR, BASE, HEAD, original.expectedVersion(), 0, 1, diff, "");
+        responseBody = output(HEAD, "");
+
+        assertEquals(COMPLETED, provider(Duration.ofSeconds(3), () -> {}).review(input).status());
+        var sent = JSON.readTree(JSON.readTree(submitted.get()).path("input").asString());
+        assertEquals(guidance, sent.path("repository_guidance").path(0).path("text").asString());
+        assertEquals(source.get(0), sent.path("diff").path(0).path("text").asString());
+        assertEquals(source.get(1), sent.path("diff").path(1).path("text").asString());
+    }
+
     @Test
     void guidanceRequiresExplicitApprovalAtAdmissionAndUnderTheSendFence() {
         guidanceFiles = Map.of("AGENTS.md", "Review arithmetic.");
