@@ -6,6 +6,7 @@ import io.github.stevdrey.prrevieworchestrator.application.MeteredProviderCalls;
 import io.github.stevdrey.prrevieworchestrator.application.RepositoryAuthorization;
 import io.github.stevdrey.prrevieworchestrator.ports.DeepReviewAuthority;
 import io.github.stevdrey.prrevieworchestrator.ports.DeepReviewProvider;
+import io.github.stevdrey.prrevieworchestrator.ports.ReviewGuidanceSource;
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
@@ -33,13 +34,13 @@ public class OpenAiDeepReviewConfiguration {
     @Bean
     DeepReviewProvider openAiDeepReview(Settings settings, JdbcTemplate jdbc, PlatformTransactionManager manager,
             JdbcReviewStateStore states, MeteredProviderCalls metering, RepositoryAuthorization authorization,
-            DeepReviewAuthority authority) {
+            DeepReviewAuthority authority, ReviewGuidanceSource guidanceSource) {
         var pricing = new OpenAiReviewPricing(settings.pricingEffectiveDate(), settings.inputRate(),
                 settings.cachedInputRate(), settings.outputRate());
         var responses = new OpenAiResponses(apiKey(settings.apiKeyFile()), settings.timeout(),
                 settings.maxOutputTokens(), pricing);
         return new OpenAiDeepReview(responses, pricing, settings.billingAccount(),
-                new JdbcReviewRequestStore(jdbc, manager, states), metering, authorization, authority);
+                new JdbcReviewRequestStore(jdbc, manager, states), metering, authorization, authority, guidanceSource);
     }
 
     private String apiKey(Path file) {

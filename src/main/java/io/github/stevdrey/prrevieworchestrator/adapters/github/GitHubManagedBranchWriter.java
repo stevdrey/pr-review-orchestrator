@@ -61,7 +61,7 @@ final class GitHubManagedBranchWriter {
     }
 
     void confirmApplied(Advance command) {
-        var token = tokens.issueForManagedBranchRead(scope);
+        var token = tokens.issueNamedContentsRead(scope);
         try {
             String path = "repos/" + token.repository() + "/git/ref/heads/" + branch.name();
             if (!matches(transport.exchange(token, path, "GET", null), command.nextHead())) {

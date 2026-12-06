@@ -43,6 +43,7 @@ import org.testcontainers.utility.MountableFile;
 class DatabaseIntegrationTest {
     private static final String HEAD = "a".repeat(40);
     private static final String NEXT_HEAD = "b".repeat(40);
+    private static final int LATEST_MIGRATION = 32;
 
     @Container
     static final PostgreSQLContainer POSTGRES = new PostgreSQLContainer(DockerImageName.parse(Objects.requireNonNull(
@@ -140,10 +141,10 @@ class DatabaseIntegrationTest {
 
     @Test
     void migrationRecordsAllVersionsAndSecondStartupIsNoOp() throws SQLException {
-        // Spring Boot migrated this fresh container before creating the context. Thirty-one SQL history rows
+        // Spring Boot migrated this fresh container before creating the context. One row per SQL migration
         // (no BASELINE/SCHEMA row) show Flyway applied each migration rather than adopting a schema.
         String history = "SELECT count(*) FROM flyway_schema_history WHERE version = '1' AND type = 'SQL' AND success";
-        assertEquals(31, count("SELECT count(*) FROM flyway_schema_history"));
+        assertEquals(LATEST_MIGRATION, count("SELECT count(*) FROM flyway_schema_history"));
         assertEquals(1, count(history));
         int checksum = count("SELECT checksum FROM flyway_schema_history WHERE version = '1'");
         assertEquals(1, count("SELECT count(*) FROM flyway_schema_history WHERE version = '2' AND type = 'SQL' AND success"));
@@ -172,6 +173,7 @@ class DatabaseIntegrationTest {
         assertEquals(1, count("SELECT count(*) FROM flyway_schema_history WHERE version = '29' AND type = 'SQL' AND success"));
         assertEquals(1, count("SELECT count(*) FROM flyway_schema_history WHERE version = '30' AND type = 'SQL' AND success"));
         assertEquals(1, count("SELECT count(*) FROM flyway_schema_history WHERE version = '31' AND type = 'SQL' AND success"));
+        assertEquals(1, count("SELECT count(*) FROM flyway_schema_history WHERE version = '32' AND type = 'SQL' AND success"));
         assertTrue(flyway.validateWithResult().validationSuccessful);
         assertTrue(flyway.getConfiguration().isCleanDisabled());
         assertThrows(FlywayException.class, flyway::clean);
@@ -185,7 +187,7 @@ class DatabaseIntegrationTest {
                         "--spring.datasource.password=" + POSTGRES.getPassword())) {
             assertTrue(restarted.isRunning());
         }
-        assertEquals(31, count("SELECT count(*) FROM flyway_schema_history"));
+        assertEquals(LATEST_MIGRATION, count("SELECT count(*) FROM flyway_schema_history"));
         assertEquals(1, count(history));
         assertEquals(checksum, count("SELECT checksum FROM flyway_schema_history WHERE version = '1'"));
     }
@@ -203,7 +205,7 @@ class DatabaseIntegrationTest {
                     VALUES (?, ?, 'pull_request', 101, 1001, ?, ?, now())
                     """, UUID.randomUUID(), UUID.randomUUID().toString(), "c".repeat(64), UUID.randomUUID());
             var latest = Flyway.configure().dataSource(dataSource).schemas(schema).defaultSchema(schema).load();
-            assertEquals(30, latest.migrate().migrationsExecuted);
+            assertEquals(LATEST_MIGRATION - 1, latest.migrate().migrationsExecuted);
             assertTrue(latest.validateWithResult().validationSuccessful);
             assertEquals(1, new JdbcTemplate(dataSource).queryForObject("""
                     SELECT count(*) FROM upgrade_fixture.inbox_events
@@ -228,7 +230,7 @@ class DatabaseIntegrationTest {
                     VALUES ('INBOX', ?, ?, 1, 'RETRY', 'INTERNAL_ERROR')
                     """, work, correlation);
             var latest = Flyway.configure().dataSource(dataSource).schemas(schema).defaultSchema(schema).load();
-            assertEquals(28, latest.migrate().migrationsExecuted);
+            assertEquals(LATEST_MIGRATION - 3, latest.migrate().migrationsExecuted);
             assertTrue(latest.validateWithResult().validationSuccessful);
             assertEquals(1, jdbc.queryForObject("""
                     SELECT count(*) FROM dispatch_upgrade_fixture.queue_transitions
@@ -273,13 +275,46 @@ class DatabaseIntegrationTest {
                     VALUES (101, 1001, 7, ?, 0, ?, 'MARK_READY', 1, ?, 'WAITING_FOR_REVIEW')
                     """, transition, HEAD, HEAD);
             var latest = Flyway.configure().dataSource(dataSource).schemas(schema).defaultSchema(schema).load();
-            assertEquals(13, latest.migrate().migrationsExecuted);
+            assertEquals(LATEST_MIGRATION - 18, latest.migrate().migrationsExecuted);
             assertEquals(transition, jdbc.queryForObject(
                     "SELECT transition_id FROM event_upgrade_fixture.pr_review_transitions", UUID.class));
             assertEquals(0, jdbc.queryForObject("SELECT count(*) FROM event_upgrade_fixture.pr_domain_events", Integer.class));
             assertEquals(0, jdbc.queryForObject("SELECT count(*) FROM event_upgrade_fixture.pr_event_deliveries", Integer.class));
         } finally {
             jdbc.execute("DROP SCHEMA IF EXISTS event_upgrade_fixture CASCADE");
+        }
+    }
+
+    @Test
+    void v31ReviewRequestsKeepTheirStateWithoutFabricatingGuidance() {
+        String schema = "guidance_upgrade_fixture";
+        var jdbc = new JdbcTemplate(dataSource);
+        try {
+            Flyway.configure().dataSource(dataSource).schemas(schema).defaultSchema(schema).target("31").load().migrate();
+            jdbc.update("INSERT INTO guidance_upgrade_fixture.installations (installation_id, account_id) VALUES (101, 1)");
+            jdbc.update("INSERT INTO guidance_upgrade_fixture.installation_repositories (installation_id, repository_id) VALUES (101, 1001)");
+            var request = UUID.randomUUID();
+            var legacy = UUID.randomUUID();
+            jdbc.update("""
+                    INSERT INTO guidance_upgrade_fixture.review_requests
+                        (id, request_key, installation_id, repository_id, pr_number, head_sha, stage, provider,
+                         actor_id, state, iteration, request_trigger)
+                    VALUES (?, ?, 101, 1001, 7, ?, 'DEEP', 'openai', 1, 'ATTEMPTED', 2, 'APPROVED_DEEP_REVIEW'),
+                           (?, ?, 101, 1001, 7, ?, 'BASELINE', 'codex', 1, 'ATTEMPTED', 1, NULL)
+                    """, request, "101/1001/7/" + HEAD + "/DEEP/openai", HEAD,
+                    legacy, "101/1001/7/" + HEAD + "/BASELINE/codex", HEAD);
+
+            var latest = Flyway.configure().dataSource(dataSource).schemas(schema).defaultSchema(schema).load();
+            assertEquals(1, latest.migrate().migrationsExecuted);
+            assertEquals(2, jdbc.queryForObject("""
+                    SELECT count(*) FROM guidance_upgrade_fixture.review_requests
+                    WHERE id IN (?, ?) AND state = 'ATTEMPTED' AND deep_guidance IS NULL
+                    """, Integer.class, request, legacy));
+            assertThrows(org.springframework.dao.DataIntegrityViolationException.class, () -> jdbc.update("""
+                    UPDATE guidance_upgrade_fixture.review_requests SET deep_guidance = '{}'::jsonb WHERE id = ?
+                    """, legacy));
+        } finally {
+            jdbc.execute("DROP SCHEMA IF EXISTS guidance_upgrade_fixture CASCADE");
         }
     }
 

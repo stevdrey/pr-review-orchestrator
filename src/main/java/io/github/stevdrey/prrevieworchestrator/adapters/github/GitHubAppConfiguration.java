@@ -1,6 +1,8 @@
 package io.github.stevdrey.prrevieworchestrator.adapters.github;
 
 import io.github.stevdrey.prrevieworchestrator.application.RepositoryAuthorization;
+import io.github.stevdrey.prrevieworchestrator.ports.ReviewGuidanceSource;
+import java.net.URI;
 import java.nio.file.Path;
 import java.time.Clock;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -27,5 +29,11 @@ public class GitHubAppConfiguration {
         // Fail closed at startup when explicitly enabled with an unreadable or invalid key.
         jwt.issue();
         return new GitHubInstallationTokens(authorization, jwt, clock);
+    }
+
+    @Bean
+    @ConditionalOnProperty(prefix = "orchestrator.github", name = "enabled", havingValue = "true")
+    ReviewGuidanceSource gitHubReviewGuidanceSource(GitHubInstallationTokens tokens) {
+        return new GitHubReviewGuidanceSource(tokens, URI.create("https://api.github.com/"));
     }
 }

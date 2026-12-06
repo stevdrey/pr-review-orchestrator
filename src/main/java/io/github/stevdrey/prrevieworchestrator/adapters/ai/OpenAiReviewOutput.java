@@ -6,6 +6,7 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.function.BiPredicate;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import tools.jackson.core.StreamReadFeature;
@@ -54,14 +55,19 @@ final class OpenAiReviewOutput {
 
     private OpenAiReviewOutput() {}
 
-    static List<DeepReview.Finding> parse(String content, DeepReview.Input input) {
+    static List<DeepReview.Finding> parse(String content, String headSha, List<DeepReview.DiffLine> evidenceLines) {
+        return parse(content, headSha, evidenceLines, (line, excerpt) -> false);
+    }
+
+    static List<DeepReview.Finding> parse(String content, String headSha, List<DeepReview.DiffLine> evidenceLines,
+            BiPredicate<DeepReview.DiffLine, String> sensitiveEvidence) {
         var root = JSON.readTree(content);
         fields(root, Set.of("head_sha", "findings"));
         var findings = root.path("findings");
-        if (!input.headSha().equals(string(root.path("head_sha"), 64)) || !findings.isArray() || findings.size() > 20) {
+        if (!headSha.equals(string(root.path("head_sha"), 64)) || !findings.isArray() || findings.size() > 20) {
             throw invalid();
         }
-        var diff = input.diff().stream().collect(Collectors.toMap(DeepReview.DiffLine::location, Function.identity()));
+        var diff = evidenceLines.stream().collect(Collectors.toMap(DeepReview.DiffLine::location, Function.identity()));
         var result = new ArrayList<DeepReview.Finding>();
         for (var item : findings) {
             fields(item, Set.of("severity", "location", "summary", "evidence"));
@@ -70,14 +76,21 @@ final class OpenAiReviewOutput {
             var location = location(item.path("location"));
             String evidence = string(item.path("evidence"), 400);
             if (location == null) {
-                if (diff.values().stream().noneMatch(line -> line.text().contains(evidence))) throw invalid();
+                if (diff.values().stream().noneMatch(line -> matchesEvidence(line, evidence, sensitiveEvidence))) {
+                    throw invalid();
+                }
             } else {
                 var line = diff.get(location);
-                if (line == null || !line.text().contains(evidence)) throw invalid();
+                if (line == null || !matchesEvidence(line, evidence, sensitiveEvidence)) throw invalid();
             }
             result.add(new DeepReview.Finding(severity, location, string(item.path("summary"), 800), evidence));
         }
         return List.copyOf(result);
+    }
+
+    private static boolean matchesEvidence(DeepReview.DiffLine line, String evidence,
+            BiPredicate<DeepReview.DiffLine, String> sensitive) {
+        return line.text().contains(evidence) && !sensitive.test(line, evidence);
     }
 
     private static DeepReview.Location location(JsonNode node) {
