@@ -109,10 +109,13 @@ final class GitHubReviewGuidanceSource implements ReviewGuidanceSource {
             }
             if (!"100644".equals(mode) && !"100755".equals(mode)) continue;
             var size = entry.path("size");
-            if (!CommitSha.isValid(sha) || !size.isIntegralNumber() || !size.canConvertToInt() || size.asInt() < 0
-                    || files.putIfAbsent(prefix + path, new Blob(sha, size.asInt())) != null) {
+            if (!CommitSha.isValid(sha) || !size.isIntegralNumber() || !size.canConvertToInt() || size.asInt() < 0) {
                 throw unavailable();
             }
+            var blob = new Blob(sha, size.asInt());
+            // An ancestor listing and the complete skills subtree can contain the same file.
+            var prior = files.putIfAbsent(prefix + path, blob);
+            if (prior != null && !prior.equals(blob)) throw unavailable();
         }
         return subtrees;
     }

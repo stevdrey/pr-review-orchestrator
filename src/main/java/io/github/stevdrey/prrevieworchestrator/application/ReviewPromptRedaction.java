@@ -60,8 +60,10 @@ public final class ReviewPromptRedaction {
     private static final Pattern DEFERRED_TYPE_DECLARATION = Pattern.compile(
             "(?i)^[ \\t]*(?:export[ \\t]+)?(?:declare[ \\t]+)?(?:const|let|var)[ \\t]+" + SECRET_KEY + ":[ \\t]*$");
     private static final Pattern TYPE_ONLY_CONTINUATION = Pattern.compile(TYPE_ANNOTATION + "[ \\t]*;");
+    private static final String SOURCE_OPERATOR =
+            "(?::|(?:>>>|>>|<<|\\*\\*|//|&&|\\|\\||\\?\\?|[+*/%&|^@-])?=)(?![=>])";
     private static final String SOURCE_ASSIGNMENT = "(?:" + ANNOTATED_ASSIGNMENT
-            + "|" + SECRET_KEY + "[:=](?![=>])[ \\t]*)";
+            + "|" + SECRET_KEY + SOURCE_OPERATOR + "[ \\t]*)";
     private static final Pattern BARE_ANNOTATED_START = Pattern.compile("(?i)^[ \\t]*" + ANNOTATED_ASSIGNMENT);
     private static final Pattern SOURCE_CREDENTIAL_START = Pattern.compile("(?i)" + SOURCE_ASSIGNMENT + "(\\S|$)");
     private static final String EXPRESSION = REFERENCE + "(?:\\([ \\t]*(?:" + REFERENCE
@@ -295,6 +297,7 @@ public final class ReviewPromptRedaction {
                 if (initializer == Redaction.LINE) result = initializer;
             }
 
+            if (kind == TextKind.PYTHON && character == '#') return result;
             // Without a file path, only skip a leading line comment for an end-of-line match.
             boolean deferredCommentLabel = syntax == QuoteSyntax.SOURCE && kind == TextKind.UNSPECIFIED
                     && previous < 0 && hasAssignment && assignments.start(1) == line.length();

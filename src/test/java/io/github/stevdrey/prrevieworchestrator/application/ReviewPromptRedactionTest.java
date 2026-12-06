@@ -227,11 +227,36 @@ class ReviewPromptRedactionTest {
     }
 
     @ParameterizedTest
+    @CsvSource({
+        "src/Settings.java, +=, //",
+        "src/settings.js, ||=, //",
+        "src/settings.ts, ??=, //",
+        "src/settings.ts, &&=, //",
+        "src/settings.py, +=, #"
+    })
+    void scansCompoundAssignmentOperandsAndPreservesRuntimeReferences(String path, String operator, String comment) {
+        String assignment = "password " + operator;
+        String literal = "\"syntheticCompoundValue\";";
+        String runtime = "provider.current();";
+        assertTrue(redaction.containsSecretInFile(path, assignment + " " + literal));
+        assertEquals("[REDACTED]", redaction.redact(assignment + " " + literal));
+        assertTrue(redaction.hasSensitiveContinuation(path, assignment, "    " + literal));
+        assertEquals("[REDACTED]", redaction.redact(assignment + "\n\n    " + comment + " fixture\n    " + literal));
+        assertFalse(redaction.containsSecretInFile(path, assignment + " " + runtime));
+        assertFalse(redaction.containsSecretInFile(path, comment + " " + assignment + " " + literal));
+        assertFalse(redaction.containsSecretInFile(path, "password == " + literal));
+        assertFalse(redaction.hasSensitiveContinuation(path, assignment, "    " + runtime));
+        assertEquals(assignment + "\n    " + runtime, redaction.redact(assignment + "\n    " + runtime));
+    }
+
+    @ParameterizedTest
     @ValueSource(strings = {".env.production", "service/settings.properties", "service/config.yaml"})
     void masksConfigurationValuesThatResembleSourceStatements(String path) {
         assertTrue(redaction.containsSecretInFile(path, "password=fixture(value);"));
         assertTrue(redaction.containsSecretInFile(path, "password=prefix + provider.get();"));
         assertTrue(redaction.hasSensitiveContinuation(path, "password =", "    fixture(value);"));
+        assertFalse(redaction.containsSecretInFile(path, "password += \"syntax fixture\";"));
+        assertFalse(redaction.hasSensitiveContinuation(path, "password +=", "    fixture(value);"));
     }
 
     @ParameterizedTest

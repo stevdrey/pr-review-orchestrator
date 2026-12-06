@@ -1595,6 +1595,33 @@ class OpenAiDeepReviewIntegrationTest {
     }
 
     @Test
+    void masksCompoundCredentialAssignmentsBeforeSubmittingAllPromptInputs() {
+        String assignment = "password +=";
+        String continuation = "    \"syntheticCompoundContinuation\";";
+        String comment = "    // continued assignment";
+        String inline = "token ??= 'syntheticCompoundInline';";
+        String neighboringLine = "const result = calculateTotal();";
+        String runtime = "password += provider.current();";
+        guidanceFiles = Map.of("AGENTS.md", String.join("\n", assignment, comment, continuation));
+        var original = input(approveBaseline());
+        var diff = List.of(original.diff().getFirst(), addedLine("src/client.ts", 1, inline),
+                addedLine("src/Settings.java", 1, assignment), addedLine("src/Settings.java", 2, comment),
+                addedLine("src/Settings.java", 3, continuation), addedLine("src/runtime.js", 1, runtime),
+                addedLine("src/client.ts", 2, neighboringLine));
+        var input = new DeepReview.Input(PR, BASE, HEAD, original.expectedVersion(), 0, 1, diff,
+                "token ||= 'syntheticCompoundContext';\nReview arithmetic.");
+
+        assertEquals(COMPLETED, provider(Duration.ofSeconds(3), () -> {}).review(input).status());
+        var sent = JSON.readTree(JSON.readTree(submitted.get()).path("input").asString());
+        assertEquals("[REDACTED]", sent.path("repository_guidance").path(0).path("text").asString());
+        assertEquals("[REDACTED]\nReview arithmetic.", sent.path("context").asString());
+        for (int i = 1; i <= 4; i++) assertEquals("[REDACTED]", sent.path("diff").path(i).path("text").asString());
+        assertEquals(runtime, sent.path("diff").path(5).path("text").asString());
+        assertEquals(neighboringLine, sent.path("diff").path(6).path("text").asString());
+        assertFalse(submitted.get().contains("syntheticCompound"));
+    }
+
+    @Test
     void guidanceRequiresExplicitApprovalAtAdmissionAndUnderTheSendFence() {
         guidanceFiles = Map.of("AGENTS.md", "Review arithmetic.");
         var input = input(approveBaseline());
