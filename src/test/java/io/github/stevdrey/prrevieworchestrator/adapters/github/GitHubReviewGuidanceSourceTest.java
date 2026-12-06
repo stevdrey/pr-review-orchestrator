@@ -85,9 +85,19 @@ class GitHubReviewGuidanceSourceTest {
         });
         server.createContext(GIT + "trees/" + TREE, exchange -> {
             reads.add(exchange.getRequestURI().toString());
-            respond(exchange, 200, Map.of("sha", TREE, "truncated", "truncated".equals(mode),
+            boolean recursive = "recursive=1".equals(exchange.getRequestURI().getQuery());
+            if (!recursive) {
+                // The scoped fallback lists only the root's direct entries.
+                respond(exchange, 200, Map.of("sha", TREE, "truncated", "truncated".equals(mode),
+                        "tree", List.of(
+                                Map.of("path", "AGENTS.md", "mode", "100644", "type", "blob", "sha", blobSha, "size", bytes.length),
+                                Map.of("path", "legacy.txt", "mode", "100664", "type", "blob", "sha", blobSha, "size", 1))));
+                return;
+            }
+            respond(exchange, 200, Map.of("sha", TREE, "truncated", "truncated".equals(mode) || "fallback".equals(mode),
                     "tree", List.of(
                             Map.of("path", "AGENTS.md", "mode", "100644", "type", "blob", "sha", blobSha, "size", bytes.length),
+                            Map.of("path", "legacy/old.txt", "mode", "100664", "type", "blob", "sha", blobSha, "size", 1),
                             Map.of("path", "src/AGENTS.md", "mode", "120000", "type", "blob", "sha", blobSha, "size", bytes.length),
                             Map.of("path", "vendor", "mode", "160000", "type", "commit", "sha", BASE))));
         });
@@ -112,7 +122,7 @@ class GitHubReviewGuidanceSourceTest {
 
     @Test
     void readsOnlyRegularBlobsFromExactBaseWithScopedReadToken() {
-        try (var snapshot = source.open(SCOPE, BASE)) {
+        try (var snapshot = source.open(SCOPE, BASE, List.of("AGENTS.md"))) {
             assertEquals(Set.of("AGENTS.md"), snapshot.files().keySet());
             assertEquals(TEXT, snapshot.read(snapshot.files().get("AGENTS.md")));
         }
@@ -128,7 +138,7 @@ class GitHubReviewGuidanceSourceTest {
     void rejectsIncompleteOrMismatchedEvidenceAndRevokesTheToken(String failure) {
         mode = failure;
         assertEquals(ReviewRequestFailure.Code.REMOTE_UNAVAILABLE, assertThrows(ReviewRequestFailure.class, () -> {
-            try (var snapshot = source.open(SCOPE, BASE)) {
+            try (var snapshot = source.open(SCOPE, BASE, List.of("AGENTS.md"))) {
                 snapshot.read(snapshot.files().get("AGENTS.md"));
             }
         }).code());
@@ -136,10 +146,22 @@ class GitHubReviewGuidanceSourceTest {
     }
 
     @Test
+    void truncatedRecursiveTreeFallsBackToScopedDirectoryReads() {
+        mode = "fallback";
+        try (var snapshot = source.open(SCOPE, BASE, List.of("src/deep/Example.java"))) {
+            assertEquals(Set.of("AGENTS.md"), snapshot.files().keySet());
+            assertEquals(TEXT, snapshot.read(snapshot.files().get("AGENTS.md")));
+        }
+        assertEquals(List.of(GIT + "commits/" + BASE, GIT + "trees/" + TREE + "?recursive=1", GIT + "trees/" + TREE,
+                GIT + "blobs/" + blobSha), reads);
+        assertEquals(1, revokes.get());
+    }
+
+    @Test
     void mapsTokenIssuanceFailureToSanitizedRemoteUnavailable() {
         mode = "token unavailable";
 
-        var failure = assertThrows(ReviewRequestFailure.class, () -> source.open(SCOPE, BASE));
+        var failure = assertThrows(ReviewRequestFailure.class, () -> source.open(SCOPE, BASE, List.of("AGENTS.md")));
 
         assertEquals(ReviewRequestFailure.Code.REMOTE_UNAVAILABLE, failure.code());
         assertEquals("REMOTE_UNAVAILABLE", failure.getMessage());
@@ -153,14 +175,14 @@ class GitHubReviewGuidanceSourceTest {
     void keepsAuthorizationDenialSeparateFromCredentialFailures() {
         authorized.set(false);
 
-        assertThrows(AuthorizationDenied.class, () -> source.open(SCOPE, BASE));
+        assertThrows(AuthorizationDenied.class, () -> source.open(SCOPE, BASE, List.of("AGENTS.md")));
         assertNull(tokenRequest);
         assertTrue(reads.isEmpty());
     }
 
     @Test
     void rechecksRepositoryMembershipBeforeReadingABlob() {
-        try (var snapshot = source.open(SCOPE, BASE)) {
+        try (var snapshot = source.open(SCOPE, BASE, List.of("AGENTS.md"))) {
             authorized.set(false);
             assertThrows(AuthorizationDenied.class, () -> snapshot.read(snapshot.files().get("AGENTS.md")));
         }

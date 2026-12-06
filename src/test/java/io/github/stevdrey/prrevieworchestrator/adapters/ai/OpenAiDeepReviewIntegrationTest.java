@@ -1636,6 +1636,26 @@ class OpenAiDeepReviewIntegrationTest {
         assertEquals(603L, ledger("charged_usd_micros", Long.class));
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"Secret: the new value is logged at INFO level.",
+        "Requests use Bearer authentication without validating the issuer.",
+        "The api_key = \\\"[REDACTED]\\\" literal is committed in tests."})
+    void credentialProseInASummaryDoesNotInvalidateTheResult(String summary) {
+        var input = input(approveBaseline());
+        responseBody = output(HEAD, FINDING.replace("Validate the divisor before dividing.", summary));
+        var result = provider(Duration.ofSeconds(3), () -> {}).review(input);
+        assertEquals(COMPLETED, result.status());
+        assertEquals(summary.replace("\\\"", "\""), result.findings().getFirst().summary());
+    }
+
+    @Test
+    void recognizableCredentialInASummaryInvalidatesTheResult() {
+        var input = input(approveBaseline());
+        responseBody = output(HEAD, FINDING.replace("Validate the divisor before dividing.",
+                "Leaks ghp_syntheticFixture0123456789."));
+        assertEquals(INVALID_RESPONSE, provider(Duration.ofSeconds(3), () -> {}).review(input).status());
+    }
+
     @Test
     void returnsAValidatedGeneralFindingWithoutInventingAnInlineLocation() {
         var input = input(approveBaseline());
@@ -1795,7 +1815,7 @@ class OpenAiDeepReviewIntegrationTest {
     }
 
     private ReviewGuidanceSource guidanceSource() {
-        return (scope, base) -> {
+        return (scope, base, changed) -> {
             beforeGuidanceRead.run();
             if (guidanceUnavailable) throw new ReviewRequestFailure(ReviewRequestFailure.Code.REMOTE_UNAVAILABLE);
             return new ReviewGuidanceSource.Snapshot() {

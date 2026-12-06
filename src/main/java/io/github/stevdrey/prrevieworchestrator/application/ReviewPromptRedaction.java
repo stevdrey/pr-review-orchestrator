@@ -30,7 +30,7 @@ public final class ReviewPromptRedaction {
     private static final Pattern SECRET_FORMAT = Pattern.compile(
             "(?i)(?<![a-z0-9])(?:gh[pousr]_[a-z0-9]{12,}|github_pat_[a-z0-9_]{12,}|sk-[a-z0-9_-]{16,}|"
             + "(?:AKIA|ASIA)[A-Z0-9]{16}|xox[baprs]-[a-z0-9-]{12,})|"
-            + "\\bbearer[ \\t]+[a-z0-9_./+=~-]{8,}|\\b[a-z][a-z0-9+.-]{0,20}://[^\\s/:@]+:[^\\s/@]+@");
+            + "\\bbearer[ \\t]+(?=[a-z0-9_./+=~-]*(?:[0-9_+=~]|[./-][a-z0-9_+=~]))[a-z0-9_./+=~-]{8,}|\\b[a-z][a-z0-9+.-]{0,20}://[^\\s/:@]+:[^\\s/@]+@");
     private static final Pattern QUOTED_CREDENTIAL = Pattern.compile("(?i)" + ASSIGNMENT
             + "(?:\"[^\"\\r\\n]+|'[^'\\r\\n]+|`[^`\\r\\n]+)");
     private static final Pattern FLOW_CONFIGURATION = Pattern.compile(

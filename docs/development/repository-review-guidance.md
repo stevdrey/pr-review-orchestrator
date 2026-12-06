@@ -1,13 +1,13 @@
 # Repository review guidance
 
-[Issue #34](https://github.com/stevdrey/pr-review-orchestrator/issues/34) adds repository guidance to the opt-in OpenAI Responses deep-review path. The adapter reads the destination repository at the exact base SHA of the approved PR input. An installation token is scoped to that repository with Contents read and Metadata read. The GitHub adapter checks the commit and tree IDs and verifies each selected blob against its Git object hash. Symlinks and submodules are excluded. It follows neither links in Markdown nor external resources referenced by a skill.
+[Issue #34](https://github.com/stevdrey/pr-review-orchestrator/issues/34) adds repository guidance to the opt-in OpenAI Responses deep-review path. The adapter reads the destination repository at the exact base SHA of the approved PR input. An installation token is scoped to that repository with Contents read and Metadata read. The GitHub adapter checks the commit and tree IDs and verifies each selected blob against its Git object hash. Symlinks, submodules and entries with unrecognized modes are excluded. It follows neither links in Markdown nor external resources referenced by a skill.
 
 ## Selection
 
 The changed path set comes from added and removed diff lines. Unchanged context lines do not select guidance. Paths and skill names are case-sensitive.
 
-1. Include root `AGENTS.md` and each ancestor directory's `AGENTS.md` for a changed path. Deduplicate paths and order from shallowest to deepest, then lexically.
-2. Consider `docs/adr/NNNN-slug.md` in lexical order. A document is selected if its header, above the first level-two heading, contains exactly one bold `Status` line and its status is `Accepted`. The colon is optional. A qualifier such as `Accepted for the isolated pilot` is allowed and stays in the advisory text.
+1. Include root `AGENTS.md` and each ancestor directory's `AGENTS.md` for a changed path. Deduplicate paths and present them from shallowest to deepest, then lexically. The AGENTS budget is filled from the deepest file first.
+2. Consider `docs/adr/NNNN-slug.md`, filling the budget from the newest number and presenting selected documents in lexical order. A document is selected if its header, above the first level-two heading, contains exactly one bold `Status` line and its status is `Accepted`. The colon is optional. A qualifier such as `Accepted for the isolated pilot` is allowed and stays in the advisory text.
 3. Read the optional `.github/review-skills.json` as a JSON array of up to 32 rules. Each rule has exactly `prefix` and `skill` string fields. An empty prefix matches all changed paths. Any other prefix matches an exact path or a directory followed by a slash. A skill name consists of lower-case letters or digits in hyphen-separated segments, up to 64 characters. The matched rules select regular `.agents/skills/<skill>/SKILL.md` files. Deduplicate and order by skill name. For a working example, see the [repository's skill map](../../.github/review-skills.json).
 
 Only the base tree supplies paths and document contents. Edits to instructions or the skill map in the PR are ordinary diff evidence. Reversing the input line order produces the same guidance and provenance for a given base and changed path set.
@@ -19,13 +19,13 @@ Within repository advice, the prompt places applicable accepted ADRs ahead of AG
 | Boundary | Limit |
 | --- | --- |
 | GitHub reads | 15 seconds across commit, tree and blob reads after token issuance, at most four seconds per response |
-| Recursive tree response | 2 MiB and GitHub must report it complete |
-| Candidates | 32 combined candidate AGENTS, ADR and matched skill paths |
+| Recursive tree response | 2 MiB and GitHub must report it complete. Otherwise the adapter reads only the root, the changed paths' ancestor directories, `docs/adr` and `.github` without recursion, plus the complete `.agents/skills` subtree |
+| Candidates | 32 combined AGENTS and matched skill paths. ADR reads, accepted or not, share the remaining allowance |
 | Source file or skill map | 16,384 UTF-8 bytes |
 | Sent guidance text | At most 4,096 bytes per document. Category budgets are 4,096 bytes for AGENTS, 12,288 for ADRs and 4,096 for skills |
 | Existing review input and request | 48,000 bytes for diff text, paths and caller context before serialization, 350,000 bytes for the complete serialized Responses request |
 
-Redaction precedes excerpting. Excerpts stop at a UTF-8 boundary. Each category uses its own budget in selection order. Files past that budget are omitted. A malformed skill map, a missing selected skill, or an oversized source that must be read requires human intervention. Incomplete GitHub snapshots, invalid blobs and unavailable reads prevent provider dispatch. Token issuance and expiry failures produce the sanitized `REMOTE_UNAVAILABLE` outcome, while repository authorization errors retain their own result. A repository with no applicable guidance can proceed with an empty bundle.
+Redaction precedes excerpting. Excerpts stop at a UTF-8 boundary. Each category uses its own budget in priority order. A document whose excerpt does not fit the remaining budget is omitted rather than truncated. A malformed skill map, a missing selected skill, or an oversized source that must be read requires human intervention. Incomplete GitHub snapshots, invalid blobs and unavailable reads prevent provider dispatch. Token issuance and expiry failures produce the sanitized `REMOTE_UNAVAILABLE` outcome, while repository authorization errors retain their own result. A repository with no applicable guidance can proceed with an empty bundle.
 
 ## Trust and approval
 

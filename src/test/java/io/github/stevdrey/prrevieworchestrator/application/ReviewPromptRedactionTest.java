@@ -14,6 +14,27 @@ class ReviewPromptRedactionTest {
 
     @ParameterizedTest
     @ValueSource(strings = {
+        "Requests use Bearer authentication without validating the issuer.",
+        "// Bearer credentials are validated by the gateway.",
+        "Bearer authentication."
+    })
+    void bearerProseIsNotACredential(String text) {
+        assertFalse(redaction.containsSecret(text));
+        assertFalse(redaction.containsRecognizableSecret(text));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "Authorization: Bearer eyJhbGciOi.eyJzdWIiOi.c2lnbmF0dXJl",
+        "Bearer syntheticFixture0123456789",
+        "bearer abcdefgh_ijklmnop"
+    })
+    void bearerTokenValuesRemainRecognizable(String text) {
+        assertTrue(redaction.containsRecognizableSecret(text));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
         "AWS_SECRET_ACCESS_KEY=syntheticFixture+/0123456789 # configuration",
         "aws_secret_access_key = syntheticFixture+/0123456789",
         "aws.secretAccessKey: syntheticFixture+/0123456789",

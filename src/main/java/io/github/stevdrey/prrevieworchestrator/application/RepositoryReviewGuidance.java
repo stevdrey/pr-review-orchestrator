@@ -44,17 +44,21 @@ public final class RepositoryReviewGuidance {
     public ReviewGuidance load(DeepReview.Input input) {
         var changed = input.diff().stream().filter(line -> line.change() != DeepReview.Change.CONTEXT)
                 .map(line -> line.location().path()).distinct().sorted().toList();
-        try (var snapshot = source.open(input.pr().scope(), input.baseSha())) {
+        try (var snapshot = source.open(input.pr().scope(), input.baseSha(), changed)) {
             var files = snapshot.files();
             var agents = agentPaths(changed, files.keySet());
             var adrs = files.keySet().stream().filter(path -> ADR.matcher(path).matches()).sorted().toList();
             var skills = files.containsKey(SKILL_MAP) ? skillPaths(read(snapshot, SKILL_MAP), changed) : List.<String>of();
-            if (agents.size() + adrs.size() + skills.size() > MAX_CANDIDATES
-                    || !files.keySet().containsAll(skills)) throw unsupported();
+            // ADRs share the remaining read allowance instead of counting toward the cap.
+            if (agents.size() + skills.size() > MAX_CANDIDATES || !files.keySet().containsAll(skills)) {
+                throw unsupported();
+            }
             var excerpts = new ArrayList<ReviewGuidance.Excerpt>();
-            append(snapshot, agents, 4_096, false, excerpts);
-            append(snapshot, adrs, 12_288, true, excerpts);
-            append(snapshot, skills, 4_096, false, excerpts);
+            // Fill budgets from the closest AGENTS file and the newest ADR, then present in precedence order.
+            excerpts.addAll(select(snapshot, agents.reversed(), agents, 4_096, false, agents.size()));
+            excerpts.addAll(select(snapshot, adrs.reversed(), adrs, 12_288, true,
+                    MAX_CANDIDATES - agents.size() - skills.size()));
+            excerpts.addAll(select(snapshot, skills, skills, 4_096, false, skills.size()));
             return new ReviewGuidance(input.baseSha(), excerpts);
         }
     }
@@ -103,20 +107,27 @@ public final class RepositoryReviewGuidance {
                         .noneMatch(part -> part.isEmpty() || part.equals(".") || part.equals(".."));
     }
 
-    private void append(Snapshot snapshot, List<String> paths, int budget, boolean acceptedOnly,
-            List<ReviewGuidance.Excerpt> excerpts) {
-        for (String path : paths) {
-            if (budget < 4) return;
+    /** Reads in priority order, omits documents past the budget, and returns kept excerpts in presentation order. */
+    private List<ReviewGuidance.Excerpt> select(Snapshot snapshot, List<String> priority, List<String> presentation,
+            int budget, boolean acceptedOnly, int readLimit) {
+        var kept = new ArrayList<ReviewGuidance.Excerpt>();
+        int reads = 0;
+        for (String path : priority) {
+            if (budget < 4 || reads >= readLimit) break;
             if (redaction.containsSecret(path)) throw unsupported();
+            reads++;
             String raw = read(snapshot, path);
             if (acceptedOnly && !accepted(raw)) continue;
             String redacted = redaction.redact(raw);
-            String excerpt = fit(redacted, Math.min(budget, MAX_EXCERPT_BYTES));
-            if (excerpt.isBlank()) continue;
-            budget -= excerpt.getBytes(StandardCharsets.UTF_8).length;
-            excerpts.add(new ReviewGuidance.Excerpt(path, snapshot.files().get(path).sha(), excerpt,
+            String excerpt = fit(redacted, MAX_EXCERPT_BYTES);
+            int bytes = excerpt.getBytes(StandardCharsets.UTF_8).length;
+            if (excerpt.isBlank() || bytes > budget) continue;
+            budget -= bytes;
+            kept.add(new ReviewGuidance.Excerpt(path, snapshot.files().get(path).sha(), excerpt,
                     redaction.containsSecret(raw), excerpt.length() != redacted.length()));
         }
+        kept.sort(Comparator.comparingInt(excerpt -> presentation.indexOf(excerpt.path())));
+        return kept;
     }
 
     private boolean accepted(String text) {

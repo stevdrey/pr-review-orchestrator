@@ -10,6 +10,7 @@ import io.github.stevdrey.prrevieworchestrator.domain.ReviewRequestFailure;
 import io.github.stevdrey.prrevieworchestrator.ports.ReviewGuidanceSource;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -84,7 +85,7 @@ class RepositoryReviewGuidanceTest {
                 "docs/adr/0001-policy.md", "**Status:** Accepted\nPolicy.",
                 ".github/review-skills.json", "[{\"prefix\":\"\",\"skill\":\"review\"}]",
                 ".agents/skills/review/SKILL.md", "Use defensive review."));
-        var guidance = loader(source).load(input(List.of(line("src/Example.java", DeepReview.Change.ADDED))));
+        var guidance = loader(source).load(input(List.of(line("Example.java", DeepReview.Change.ADDED))));
         var entry = guidance.excerpts().getFirst();
         var evidence = guidance.provenance().sources().getFirst();
 
@@ -96,6 +97,41 @@ class RepositoryReviewGuidanceTest {
         assertTrue(evidence.truncated());
         assertEquals(List.of("AGENTS.md", "docs/adr/0001-policy.md", ".agents/skills/review/SKILL.md"),
                 guidance.excerpts().stream().map(ReviewGuidance.Excerpt::path).toList());
+    }
+
+    @Test
+    void closestAgentsFileFillsTheBudgetFirstAndDocumentsPastItAreOmitted() {
+        var source = new Fixture(Map.of(
+                "AGENTS.md", "r".repeat(4_095),
+                "src/AGENTS.md", "Local."));
+        var guidance = loader(source).load(input(List.of(line("src/Example.java", DeepReview.Change.ADDED))));
+        assertEquals(List.of("src/AGENTS.md"), guidance.excerpts().stream().map(ReviewGuidance.Excerpt::path).toList());
+        assertFalse(guidance.provenance().sources().getFirst().truncated());
+    }
+
+    @Test
+    void newestAcceptedAdrsFillTheBudgetAndKeepLexicalPresentationOrder() {
+        var entries = new LinkedHashMap<String, String>();
+        for (int i = 1; i <= 6; i++) {
+            entries.put("docs/adr/%04d-decision.md".formatted(i), "**Status:** Accepted\n" + "d".repeat(3_000));
+        }
+        var guidance = loader(new Fixture(entries)).load(input(List.of(line("Sample.java", DeepReview.Change.ADDED))));
+        assertEquals(List.of("docs/adr/0003-decision.md", "docs/adr/0004-decision.md", "docs/adr/0005-decision.md",
+                "docs/adr/0006-decision.md"), guidance.excerpts().stream().map(ReviewGuidance.Excerpt::path).toList());
+        assertTrue(guidance.provenance().sources().stream().noneMatch(ReviewGuidance.Source::truncated));
+    }
+
+    @Test
+    void manyAdrsShareTheRemainingReadAllowanceInsteadOfBlockingReview() {
+        var entries = new LinkedHashMap<String, String>();
+        entries.put("AGENTS.md", "Root.");
+        for (int i = 1; i <= 40; i++) {
+            entries.put("docs/adr/%04d-decision.md".formatted(i), "**Status:** Proposed\nDraft.");
+        }
+        var source = new Fixture(entries);
+        var guidance = loader(source).load(input(List.of(line("Sample.java", DeepReview.Change.ADDED))));
+        assertEquals(List.of("AGENTS.md"), guidance.excerpts().stream().map(ReviewGuidance.Excerpt::path).toList());
+        assertEquals(32, source.reads.size());
     }
 
     @Test
@@ -135,7 +171,7 @@ class RepositoryReviewGuidanceTest {
 
         private Fixture(Map<String, String> entries) {
             entries.forEach((path, text) -> {
-                var blob = new Blob(Integer.toHexString(files.size()) + "0".repeat(39),
+                var blob = new Blob("%040x".formatted(files.size()),
                         text.getBytes(StandardCharsets.UTF_8).length);
                 files.put(path, blob);
                 content.put(blob, text);
@@ -143,7 +179,7 @@ class RepositoryReviewGuidanceTest {
         }
 
         @Override
-        public Snapshot open(RepositoryScope scope, String baseSha) {
+        public Snapshot open(RepositoryScope scope, String baseSha, Collection<String> changedPaths) {
             assertEquals(SCOPE, scope);
             assertEquals(BASE, baseSha);
             return new Snapshot() {

@@ -241,7 +241,8 @@ final class OpenAiResponses {
             var findings = OpenAiReviewOutput.parse(message.path("text").asString(), prepared.headSha(),
                     prepared.evidence(), (line, excerpt) -> redaction.containsSecretInFile(line.location().path(), line.text())
                             || redaction.containsRecognizableSecret(excerpt));
-            if (findings.stream().anyMatch(finding -> redaction.containsSecret(finding.summary()))) {
+            // Summaries are prose; only recognizable credential formats or the known key invalidate them.
+            if (findings.stream().anyMatch(finding -> redaction.containsRecognizableSecret(finding.summary()))) {
                 return failed(INVALID_RESPONSE, id, usage);
             }
             if (prepared.hiddenChanges() && findings.isEmpty()) return failed(INCOMPLETE, id, usage);
