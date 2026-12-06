@@ -1434,25 +1434,75 @@ class OpenAiDeepReviewIntegrationTest {
     }
 
     @ParameterizedTest
+    @ValueSource(ints = {-1, 1})
+    void masksUnchangedContinuationOfRemovedCredentialWithLineOffset(int offset) {
+        var original = input(approveBaseline());
+        String path = "src/Credentials.java";
+        var shift = offset > 0 ? addedLine(path, 3, "int padding = 0;")
+                : new DeepReview.DiffLine(new DeepReview.Location(path, DeepReview.Side.LEFT, 3),
+                        DeepReview.Change.REMOVED, "int padding = 0;");
+        var removal = new DeepReview.DiffLine(new DeepReview.Location(path, DeepReview.Side.LEFT, 10),
+                DeepReview.Change.REMOVED, "String password = prefix");
+        var comment = new DeepReview.DiffLine(new DeepReview.Location(path, DeepReview.Side.RIGHT, 11 + offset),
+                DeepReview.Change.CONTEXT, "    // join the fixture");
+        var continuation = new DeepReview.DiffLine(new DeepReview.Location(path, DeepReview.Side.RIGHT, 12 + offset),
+                DeepReview.Change.CONTEXT, "    + \"syntheticContextContinuation\";");
+        var diff = List.of(original.diff().getFirst(), continuation, removal, comment, shift,
+                addedLine(path, 10 + offset, "String display = prefix"));
+        var input = new DeepReview.Input(PR, BASE, HEAD, original.expectedVersion(), 0, 1, diff, "");
+
+        assertEquals(COMPLETED, provider(Duration.ofSeconds(3), () -> {}).review(input).status());
+        var sent = JSON.readTree(JSON.readTree(submitted.get()).path("input").asString());
+        assertEquals("[REDACTED]", sent.path("diff").path(1).path("text").asString());
+        assertEquals("[REDACTED]", sent.path("diff").path(2).path("text").asString());
+        assertFalse(submitted.get().contains("syntheticContextContinuation"));
+    }
+
+    @Test
+    void retainsSemicolonFreeRuntimeContinuationInGuidanceAndTheDiff() {
+        var original = input(approveBaseline());
+        String assignment = "const token = prefix";
+        String continuation = "    + runtimeToken";
+        String following = "const result = calculateTotal()";
+        String guidance = String.join("\n", assignment, continuation, following);
+        guidanceFiles = Map.of("AGENTS.md", guidance);
+        String path = "src/client.ts";
+        var diff = List.of(original.diff().getFirst(), addedLine(path, 1, assignment),
+                addedLine(path, 2, continuation), addedLine(path, 3, following));
+        var input = new DeepReview.Input(PR, BASE, HEAD, original.expectedVersion(), 0, 1, diff, "");
+
+        assertEquals(COMPLETED, provider(Duration.ofSeconds(3), () -> {}).review(input).status());
+        var sent = JSON.readTree(JSON.readTree(submitted.get()).path("input").asString());
+        assertEquals(guidance, sent.path("repository_guidance").path(0).path("text").asString());
+        assertEquals(continuation, sent.path("diff").path(2).path("text").asString());
+        assertEquals(following, sent.path("diff").path(3).path("text").asString());
+    }
+
+    @ParameterizedTest
     @CsvSource({
-        "src/client.py, token = credential_provider.issue(), false",
-        "src/client.py, token = credential_provider.issue(), true",
-        "src/client.ts, token = tokenProvider.issue(), false",
-        "src/client.ts, token = tokenProvider.issue(), true"
+        "src/client.py, token = credential_provider.issue(), false, false",
+        "src/client.py, token = credential_provider.issue(), true, false",
+        "src/client.ts, token = tokenProvider.issue(), false, false",
+        "src/client.ts, token = tokenProvider.issue(), true, false",
+        "src/client.py, token = credential_provider.issue(), false, true",
+        "src/client.py, token = credential_provider.issue(), true, true",
+        "src/client.ts, token = tokenProvider.issue(), false, true",
+        "src/client.ts, token = tokenProvider.issue(), true, true"
     })
-    void acceptsRuntimeCredentialEvidenceWithItsSourcePath(String path, String reference, boolean general) {
+    void acceptsRuntimeCredentialEvidenceWithItsSourcePath(String path, String reference, boolean general, boolean partial) {
         var original = input(approveBaseline());
         var input = new DeepReview.Input(PR, BASE, HEAD, original.expectedVersion(), 0, 1,
                 List.of(addedLine(path, 7, reference)), "");
         String location = "{\"path\":\"src/Example.java\",\"side\":\"RIGHT\",\"line\":7}";
+        String excerpt = partial ? reference.substring(0, reference.length() - 1) : reference;
         responseBody = output(HEAD, FINDING.replace(location, general ? "null" : location.replace("src/Example.java", path))
-                .replace("total / count", reference)
+                .replace("total / count", excerpt)
                 .replace("Validate the divisor before dividing.", "Check the provider error handling."));
 
         var result = provider(Duration.ofSeconds(3), () -> {}).review(input);
 
         assertEquals(COMPLETED, result.status());
-        assertEquals(reference, result.findings().getFirst().evidence());
+        assertEquals(excerpt, result.findings().getFirst().evidence());
         assertEquals(general ? null : input.diff().getFirst().location(), result.findings().getFirst().location());
         assertTrue(submitted.get().contains(reference));
     }

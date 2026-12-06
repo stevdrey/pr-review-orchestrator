@@ -18,6 +18,7 @@ import java.net.http.HttpTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -26,6 +27,7 @@ import java.util.UUID;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.stream.Collectors;
 import tools.jackson.databind.JsonNode;
 
 /** A single foreground Responses POST. Repository data is untrusted input and no tools are enabled. */
@@ -97,17 +99,19 @@ final class OpenAiResponses {
 
     Prepared prepare(DeepReview.Input input, ReviewGuidance guidance) {
         var sensitivePaths = new HashSet<String>();
-        var lines = new HashMap<DeepReview.Location, String>();
-        input.diff().forEach(line -> lines.put(line.location(), line.text()));
-        for (var line : input.diff()) {
-            var location = line.location();
+        var lines = sourceLines(input.diff());
+        for (var entry : lines.entrySet()) {
+            var location = entry.getKey();
             if (redaction.containsSecret(location.path())) {
                 throw new IllegalArgumentException("Unsafe diff path");
             }
-            String continuation = location.line() == Integer.MAX_VALUE ? null
-                    : lines.get(new DeepReview.Location(location.path(), location.side(), location.line() + 1));
-            if (redaction.startsSensitiveBlock(location.path(), line.text())
-                    || redaction.hasSensitiveContinuation(location.path(), line.text(), continuation)) {
+            String text = entry.getValue();
+            if (redaction.startsSensitiveBlock(location.path(), text)
+                    || redaction.hasSensitiveContinuationIn(location.path(), text, offset -> {
+                        long number = (long) location.line() + offset;
+                        return number > Integer.MAX_VALUE ? null
+                                : lines.get(new DeepReview.Location(location.path(), location.side(), (int) number));
+                    })) {
                 sensitivePaths.add(location.path());
             }
         }
@@ -149,6 +153,35 @@ final class OpenAiResponses {
             throw new IllegalArgumentException("Responses payload too large");
         }
         return new Prepared(body, input.headSha(), List.copyOf(evidence), hiddenChanges);
+    }
+
+    private Map<DeepReview.Location, String> sourceLines(List<DeepReview.DiffLine> diff) {
+        var lines = new HashMap<DeepReview.Location, String>();
+        diff.forEach(line -> lines.put(line.location(), line.text()));
+        var files = diff.stream().collect(Collectors.groupingBy(line -> line.location().path()));
+        for (var file : files.entrySet()) {
+            var removed = file.getValue().stream().filter(line -> line.change() == DeepReview.Change.REMOVED)
+                    .mapToInt(line -> line.location().line()).sorted().toArray();
+            var right = file.getValue().stream().filter(line -> line.location().side() == DeepReview.Side.RIGHT)
+                    .sorted(Comparator.comparingInt(line -> line.location().line())).toList();
+            int additions = 0;
+            int removals = 0;
+            for (var line : right) {
+                if (line.change() == DeepReview.Change.ADDED) {
+                    additions++;
+                    continue;
+                }
+                // Context has the same ordinal among unchanged lines on either side of a complete diff.
+                long oldLine = (long) line.location().line() - additions + removals;
+                while (removals < removed.length && removed[removals] <= oldLine) {
+                    removals++;
+                    oldLine++;
+                }
+                if (oldLine > Integer.MAX_VALUE) throw new IllegalArgumentException("Invalid context line");
+                lines.put(new DeepReview.Location(file.getKey(), DeepReview.Side.LEFT, (int) oldLine), line.text());
+            }
+        }
+        return lines;
     }
 
     Observation send(Prepared prepared, UUID requestId) {
@@ -206,7 +239,8 @@ final class OpenAiResponses {
                 return failed(INVALID_RESPONSE, id, usage);
             }
             var findings = OpenAiReviewOutput.parse(message.path("text").asString(), prepared.headSha(),
-                    prepared.evidence(), redaction::containsSecretInFile);
+                    prepared.evidence(), (line, excerpt) -> redaction.containsSecretInFile(line.location().path(), line.text())
+                            || redaction.containsRecognizableSecret(excerpt));
             if (findings.stream().anyMatch(finding -> redaction.containsSecret(finding.summary()))) {
                 return failed(INVALID_RESPONSE, id, usage);
             }

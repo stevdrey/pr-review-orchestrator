@@ -1,5 +1,6 @@
 package io.github.stevdrey.prrevieworchestrator.application;
 
+import java.util.function.IntFunction;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
@@ -26,11 +27,12 @@ public final class ReviewPromptRedaction {
     private static final Pattern SOURCE_TRIPLE_VALUE = Pattern.compile("(?i)" + SOURCE_TRIPLE_LITERAL);
     private static final Pattern SOURCE_TRIPLE_ASSIGNMENT = Pattern.compile("(?i)" + ASSIGNMENT + SOURCE_TRIPLE_LITERAL);
     private static final Pattern TEMPLATE_START = Pattern.compile("(?i)" + ASSIGNMENT + "(`)");
-    private static final Pattern SECRET_LINE = Pattern.compile(
+    private static final Pattern SECRET_FORMAT = Pattern.compile(
             "(?i)(?<![a-z0-9])(?:gh[pousr]_[a-z0-9]{12,}|github_pat_[a-z0-9_]{12,}|sk-[a-z0-9_-]{16,}|"
             + "(?:AKIA|ASIA)[A-Z0-9]{16}|xox[baprs]-[a-z0-9-]{12,})|"
-            + "\\bbearer[ \\t]+[a-z0-9_./+=~-]{8,}|\\b[a-z][a-z0-9+.-]{0,20}://[^\\s/:@]+:[^\\s/@]+@|"
-            + ASSIGNMENT + "(?:\"[^\"\\r\\n]+|'[^'\\r\\n]+|`[^`\\r\\n]+)");
+            + "\\bbearer[ \\t]+[a-z0-9_./+=~-]{8,}|\\b[a-z][a-z0-9+.-]{0,20}://[^\\s/:@]+:[^\\s/@]+@");
+    private static final Pattern QUOTED_CREDENTIAL = Pattern.compile("(?i)" + ASSIGNMENT
+            + "(?:\"[^\"\\r\\n]+|'[^'\\r\\n]+|`[^`\\r\\n]+)");
     private static final Pattern FLOW_CONFIGURATION = Pattern.compile(
             "^[ \\t]*(?:-[ \\t]+)?(?:[^\\s:#{}\\[\\]][^:#{}\\[\\]]*:[ \\t]*)?[{\\[]");
     private static final String YAML_KEY = "(?:[a-zA-Z0-9_.-]+|'(?:[^']++|'')*+'|\"(?:[^\"\\\\]++|\\\\.)*+\")";
@@ -64,6 +66,7 @@ public final class ReviewPromptRedaction {
     private static final String REFERENCE_EXPRESSION = EXPRESSION + "(?:[ \\t]*\\+[ \\t]*" + EXPRESSION + ")*+";
     private static final Pattern SOURCE_STATEMENT = Pattern.compile(REFERENCE_EXPRESSION + "[ \\t]*;[ \\t]*(?://.*)?");
     private static final Pattern SOURCE_EXPRESSION = Pattern.compile(REFERENCE_EXPRESSION);
+    private static final Pattern REFERENCE_CONTINUATION = Pattern.compile(REFERENCE_EXPRESSION + "[ \\t]*(?://.*)?");
     private static final Pattern LEADING_OPERATOR = Pattern.compile("[ \\t]*(?:\\+(?![+=])|-(?![-=])|\\|\\||&&|\\?\\?|[?:])");
     private static final Pattern YAML_FILE = Pattern.compile("(?i)\\.ya?ml$");
     private static final Pattern CONFIG_FILE = Pattern.compile(
@@ -109,6 +112,12 @@ public final class ReviewPromptRedaction {
         return containsSecret(text, textKind(path));
     }
 
+    /** Checks formats that still identify a credential when an excerpt starts mid-token. */
+    public boolean containsRecognizableSecret(String text) {
+        return containsPrivateKeyMarker(text) || knownSecret != null && text.contains(knownSecret)
+                || SECRET_FORMAT.matcher(text).find();
+    }
+
     private TextKind textKind(String path) {
         if (YAML_FILE.matcher(path).find()) return TextKind.YAML;
         if (CONFIG_FILE.matcher(path).find()) return TextKind.CONFIG;
@@ -127,23 +136,24 @@ public final class ReviewPromptRedaction {
     }
 
     public boolean hasSensitiveContinuation(String path, String line, String continuation) {
-        return hasSensitiveContinuation(line, continuation, textKind(path));
+        return hasSensitiveContinuationIn(path, line, offset -> offset == 1 ? continuation : null);
     }
 
-    private boolean hasSensitiveContinuation(String line, String continuation, TextKind kind) {
+    /** Reads successive physical lines by offset. A missing line ends the available source context. */
+    public boolean hasSensitiveContinuationIn(String path, String line, IntFunction<String> followingLines) {
+        return hasSensitiveContinuation(line, followingLines, textKind(path));
+    }
+
+    private boolean hasSensitiveContinuation(String line, IntFunction<String> followingLines, TextKind kind) {
+        String continuation = followingLines.apply(1);
         boolean annotatedSplit = !kind.configuration() && ANNOTATED_SPLIT_START.matcher(line).find()
                 && quoteSyntax(line, kind) != QuoteSyntax.YAML;
         if (SPLIT_START.matcher(line).find() || annotatedSplit) {
             return continuation == null || kind == TextKind.UNSPECIFIED && BARE_SPLIT_START.matcher(line).find()
                     || !isSourceExpression(continuation.strip(), kind);
         }
-        if (!kind.configuration() && continuation != null) {
-            var operator = LEADING_OPERATOR.matcher(continuation);
-            // A terminated expression made entirely of runtime references adds no literal.
-            if (operator.lookingAt()
-                    && !SOURCE_STATEMENT.matcher(continuation.substring(operator.end()).strip()).matches()
-                    && scanCredential(line, kind, true) == Redaction.BLOCK) return true;
-        }
+        if (!kind.configuration() && continuation != null && SOURCE_CREDENTIAL_START.matcher(line).find()
+                && scanCredential(line, kind, followingLines) == Redaction.BLOCK) return true;
         if (kind.source()) return false;
         var assignment = CONFIG_ASSIGNMENT.matcher(line);
         if (!assignment.find() || isSourceExpression(assignment.group(1).stripTrailing(), kind)) return false;
@@ -157,6 +167,29 @@ public final class ReviewPromptRedaction {
                 && !continuation.isBlank() && indentation(continuation) > indentation(line);
     }
 
+    private boolean hasSensitiveOperatorContinuation(IntFunction<String> followingLines, QuoteSyntax syntax,
+            boolean inComment) {
+        for (int offset = 1; ; offset++) {
+            String line = followingLines.apply(offset);
+            if (line == null) return false;
+            String text = line.stripLeading();
+            while (inComment || text.startsWith("/*")) {
+                int end = text.indexOf("*/", inComment ? 0 : 2);
+                inComment = end < 0;
+                if (inComment) break;
+                text = text.substring(end + 2).stripLeading();
+            }
+            if (inComment || text.isEmpty() || text.startsWith("//")
+                    || syntax == QuoteSyntax.SOURCE && text.startsWith("#")) continue;
+            var operator = LEADING_OPERATOR.matcher(text);
+            if (!operator.lookingAt()) return false;
+            String operand = text.substring(operator.end()).strip();
+            if (SOURCE_STATEMENT.matcher(operand).matches()) return false;
+            // A semicolon-free runtime operand can be followed by another leading operator.
+            if (!REFERENCE_CONTINUATION.matcher(operand).matches()) return true;
+        }
+    }
+
     private int indentation(String line) {
         return line.length() - line.stripLeading().length();
     }
@@ -166,10 +199,10 @@ public final class ReviewPromptRedaction {
     }
 
     private Redaction scanCredential(String line, TextKind kind) {
-        return scanCredential(line, kind, false);
+        return scanCredential(line, kind, null);
     }
 
-    private Redaction scanCredential(String line, TextKind kind, boolean leadingOperatorFollows) {
+    private Redaction scanCredential(String line, TextKind kind, IntFunction<String> followingLines) {
         if (YAML_BLOCK_START.matcher(line).find()) return Redaction.BLOCK;
         var syntax = quoteSyntax(line, kind);
         var credentialStart = switch (syntax) {
@@ -177,17 +210,17 @@ public final class ReviewPromptRedaction {
             case SOURCE, JAVASCRIPT -> SOURCE_CREDENTIAL_START;
             case OTHER -> QUOTED_START;
         };
-        var result = scanCredential(line, syntax, credentialStart, leadingOperatorFollows);
+        var result = scanCredential(line, syntax, credentialStart, followingLines);
         if (result != Redaction.NONE || kind != TextKind.UNSPECIFIED || syntax != QuoteSyntax.YAML) return result;
         // An annotated source assignment can also look like a bare YAML key in path-free text.
         if (BARE_ANNOTATED_START.matcher(line).find()) {
-            result = scanCredential(line, QuoteSyntax.SOURCE, SOURCE_CREDENTIAL_START, leadingOperatorFollows);
+            result = scanCredential(line, QuoteSyntax.SOURCE, SOURCE_CREDENTIAL_START, followingLines);
             if (result != Redaction.NONE) return result;
         }
         // A path-free mapping or array can also be JavaScript with source escapes or a template literal.
-        if (line.endsWith("\\")) return scanCredential(line, QuoteSyntax.JAVASCRIPT, QUOTED_START, leadingOperatorFollows);
+        if (line.endsWith("\\")) return scanCredential(line, QuoteSyntax.JAVASCRIPT, QUOTED_START, followingLines);
         return line.indexOf('`') >= 0
-                ? scanCredential(line, QuoteSyntax.JAVASCRIPT, TEMPLATE_START, leadingOperatorFollows) : Redaction.NONE;
+                ? scanCredential(line, QuoteSyntax.JAVASCRIPT, TEMPLATE_START, followingLines) : Redaction.NONE;
     }
 
     private QuoteSyntax quoteSyntax(String line, TextKind kind) {
@@ -198,7 +231,8 @@ public final class ReviewPromptRedaction {
         return kind.configuration() ? QuoteSyntax.OTHER : QuoteSyntax.SOURCE;
     }
 
-    private Redaction scanCredential(String line, QuoteSyntax syntax, Pattern credentialStart, boolean leadingOperatorFollows) {
+    private Redaction scanCredential(String line, QuoteSyntax syntax, Pattern credentialStart,
+            IntFunction<String> followingLines) {
         var assignments = credentialStart.matcher(line);
         boolean hasAssignment = assignments.find();
         var regexKeywords = REGEX_PREFIX.matcher(line);
@@ -218,7 +252,7 @@ public final class ReviewPromptRedaction {
             while (hasAssignment && assignments.start(1) < i) hasAssignment = assignments.find();
             boolean sensitive = hasAssignment && assignments.start(1) == i;
             if (sensitive && source) {
-                var initializer = scanSourceExpression(line, i, syntax, leadingOperatorFollows);
+                var initializer = scanSourceExpression(line, i, syntax, followingLines);
                 if (initializer == Redaction.BLOCK) return initializer;
                 if (initializer == Redaction.LINE) result = initializer;
             }
@@ -296,8 +330,9 @@ public final class ReviewPromptRedaction {
         return !suffix.isEmpty() && "#;,)]}".indexOf(suffix.charAt(0)) < 0;
     }
 
-    private Redaction scanSourceExpression(String line, int offset, QuoteSyntax syntax, boolean leadingOperatorFollows) {
+    private Redaction scanSourceExpression(String line, int offset, QuoteSyntax syntax, IntFunction<String> followingLines) {
         boolean pendingOperand = true;
+        boolean inComment = false;
         int groupDepth = 0;
         boolean leadingTriple = syntax == QuoteSyntax.SOURCE
                 && SOURCE_TRIPLE_VALUE.matcher(line).region(offset, line.length()).lookingAt();
@@ -308,7 +343,10 @@ public final class ReviewPromptRedaction {
             if (line.startsWith("//", i) || syntax == QuoteSyntax.SOURCE && character == '#') break;
             if (line.startsWith("/*", i)) {
                 int end = line.indexOf("*/", i + 2);
-                if (end < 0) break;
+                if (end < 0) {
+                    inComment = true;
+                    break;
+                }
                 i = end + 1;
                 continue;
             }
@@ -344,7 +382,9 @@ public final class ReviewPromptRedaction {
             }
             pendingOperand = "+\\,:?&|".indexOf(character) >= 0 || opensGroup;
         }
-        return pendingOperand || groupDepth > 0 || leadingOperatorFollows ? Redaction.BLOCK : result;
+        return pendingOperand || groupDepth > 0
+                || followingLines != null && hasSensitiveOperatorContinuation(followingLines, syntax, inComment)
+                ? Redaction.BLOCK : result;
     }
 
     private boolean startsValueToken(String line, int offset, int previous, QuoteSyntax syntax) {
@@ -400,14 +440,16 @@ public final class ReviewPromptRedaction {
         var lines = text.lines().toList();
         for (int i = 0; i < lines.size(); i++) {
             String line = lines.get(i);
+            int index = i;
             if (startsAssignmentBlock(line, kind)
-                    || i + 1 < lines.size() && hasSensitiveContinuation(line, lines.get(i + 1), kind)) return true;
+                    || i + 1 < lines.size() && hasSensitiveContinuation(line,
+                            offset -> index + offset < lines.size() ? lines.get(index + offset) : null, kind)) return true;
         }
         return false;
     }
 
     private boolean containsSingleLineSecret(String line, TextKind kind) {
-        if (SECRET_LINE.matcher(line).find()) return true;
+        if (SECRET_FORMAT.matcher(line).find() || QUOTED_CREDENTIAL.matcher(line).find()) return true;
         if (SOURCE_TRIPLE_ASSIGNMENT.matcher(line).find() && quoteSyntax(line, kind) == QuoteSyntax.SOURCE) return true;
         if ((kind.configuration() || FLOW_CONFIGURATION.matcher(line).find()) && FLOW_SECRET.matcher(line).find()) {
             return true;

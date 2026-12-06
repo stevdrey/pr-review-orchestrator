@@ -56,11 +56,11 @@ final class OpenAiReviewOutput {
     private OpenAiReviewOutput() {}
 
     static List<DeepReview.Finding> parse(String content, String headSha, List<DeepReview.DiffLine> evidenceLines) {
-        return parse(content, headSha, evidenceLines, (path, excerpt) -> false);
+        return parse(content, headSha, evidenceLines, (line, excerpt) -> false);
     }
 
     static List<DeepReview.Finding> parse(String content, String headSha, List<DeepReview.DiffLine> evidenceLines,
-            BiPredicate<String, String> sensitiveEvidence) {
+            BiPredicate<DeepReview.DiffLine, String> sensitiveEvidence) {
         var root = JSON.readTree(content);
         fields(root, Set.of("head_sha", "findings"));
         var findings = root.path("findings");
@@ -88,8 +88,9 @@ final class OpenAiReviewOutput {
         return List.copyOf(result);
     }
 
-    private static boolean matchesEvidence(DeepReview.DiffLine line, String evidence, BiPredicate<String, String> sensitive) {
-        return line.text().contains(evidence) && !sensitive.test(line.location().path(), evidence);
+    private static boolean matchesEvidence(DeepReview.DiffLine line, String evidence,
+            BiPredicate<DeepReview.DiffLine, String> sensitive) {
+        return line.text().contains(evidence) && !sensitive.test(line, evidence);
     }
 
     private static DeepReview.Location location(JsonNode node) {
