@@ -44,7 +44,7 @@ public final class ReviewPromptRedaction {
     private static final Pattern YAML_PROPERTIES = Pattern.compile(
             "(?:^|[:{\\[,?])[ \\t]*" + YAML_SPACED_PROPERTY + "++$");
     private static final Pattern YAML_CREDENTIAL_START = Pattern.compile("(?i)" + SECRET_KEY + ":[ \\t]*"
-            + "(?:" + YAML_SPACED_PROPERTY + "*+(?=[\"'])|(?=" + YAML_DEFERRED_PROPERTIES + "))([\"'!&])");
+            + "(?:" + YAML_SPACED_PROPERTY + "*+(?=[\"'])|(?=" + YAML_DEFERRED_PROPERTIES + "|$))([\"'!&]|$)");
     private static final Pattern FLOW_SECRET = Pattern.compile(
             "(?i)[{,][ \\t]*[\"']?" + SECRET_KEY + ":[ \\t]*[^\\s},\\]]");
     private static final Pattern CONFIG_ASSIGNMENT = Pattern.compile(
@@ -58,21 +58,19 @@ public final class ReviewPromptRedaction {
             + "(?:[ \\t]*[|&][ \\t]*" + TYPE_REFERENCE + ")*+[ \\t]*=(?![=>])[ \\t]*";
     private static final String SOURCE_ASSIGNMENT = "(?:" + ANNOTATED_ASSIGNMENT
             + "|" + SECRET_KEY + "[:=](?![=>])[ \\t]*)";
-    private static final Pattern ANNOTATED_SPLIT_START = Pattern.compile("(?i)" + ANNOTATED_ASSIGNMENT + "$");
     private static final Pattern BARE_ANNOTATED_START = Pattern.compile("(?i)^[ \\t]*" + ANNOTATED_ASSIGNMENT);
-    private static final Pattern SOURCE_CREDENTIAL_START = Pattern.compile("(?i)" + SOURCE_ASSIGNMENT + "(\\S)");
+    private static final Pattern SOURCE_CREDENTIAL_START = Pattern.compile("(?i)" + SOURCE_ASSIGNMENT + "(\\S|$)");
     private static final String EXPRESSION = REFERENCE + "(?:\\([ \\t]*(?:" + REFERENCE
             + "(?:[ \\t]*,[ \\t]*" + REFERENCE + ")*)?[ \\t]*\\))?";
     private static final String REFERENCE_EXPRESSION = EXPRESSION + "(?:[ \\t]*\\+[ \\t]*" + EXPRESSION + ")*+";
     private static final Pattern SOURCE_STATEMENT = Pattern.compile(REFERENCE_EXPRESSION + "[ \\t]*;[ \\t]*(?://.*)?");
     private static final Pattern SOURCE_EXPRESSION = Pattern.compile(REFERENCE_EXPRESSION);
-    private static final String CONTINUATION_END = "[ \\t]*(;)?[ \\t]*(?://.*)?";
-    private static final Pattern REFERENCE_CONTINUATION = Pattern.compile(REFERENCE_EXPRESSION + CONTINUATION_END);
     private static final String CHAIN_MEMBER = IDENTIFIER + "(?:\\([ \\t]*(?:" + EXPRESSION
             + "(?:[ \\t]*,[ \\t]*" + EXPRESSION + ")*)?[ \\t]*\\))?";
-    private static final Pattern METHOD_CONTINUATION = Pattern.compile(CHAIN_MEMBER
-            + "(?:[ \\t]*(?:\\?\\.|\\.)[ \\t]*" + CHAIN_MEMBER + ")*+" + CONTINUATION_END);
-    private static final Pattern LEADING_OPERATOR = Pattern.compile("[ \\t]*(?:(\\?\\.|\\.)(?=[ \\t]*" + IDENTIFIER
+    private static final String CHAIN = CHAIN_MEMBER + "(?:[ \\t]*(?:\\?\\.|\\.)[ \\t]*" + CHAIN_MEMBER + ")*+";
+    private static final Pattern REFERENCE_CONTINUATION = Pattern.compile(CHAIN + "(?:[ \\t]*\\+[ \\t]*" + CHAIN
+            + ")*+[ \\t]*((?:[;,)}\\]][ \\t]*)+)?(?://.*)?");
+    private static final Pattern LEADING_OPERATOR = Pattern.compile("[ \\t]*(?:(?:\\?\\.|\\.)(?=[ \\t]*" + IDENTIFIER
             + ")|\\+(?![+=])|-(?![-=])|\\|\\||&&|\\?\\?|[?:])");
     private static final Pattern YAML_FILE = Pattern.compile("(?i)\\.ya?ml$");
     private static final Pattern CONFIG_FILE = Pattern.compile(
@@ -141,6 +139,10 @@ public final class ReviewPromptRedaction {
         return containsPrivateKeyMarker(line) || startsAssignmentBlock(line, textKind(path));
     }
 
+    public boolean startsSensitiveBlock(String path, String line, IntFunction<String> followingLines) {
+        return containsPrivateKeyMarker(line) || hasSensitiveContinuationIn(path, line, followingLines);
+    }
+
     public boolean hasSensitiveContinuation(String path, String line, String continuation) {
         return hasSensitiveContinuationIn(path, line, offset -> offset == 1 ? continuation : null);
     }
@@ -152,14 +154,9 @@ public final class ReviewPromptRedaction {
 
     private boolean hasSensitiveContinuation(String line, IntFunction<String> followingLines, TextKind kind) {
         String continuation = followingLines.apply(1);
-        boolean annotatedSplit = !kind.configuration() && ANNOTATED_SPLIT_START.matcher(line).find()
-                && quoteSyntax(line, kind) != QuoteSyntax.YAML;
-        if (SPLIT_START.matcher(line).find() || annotatedSplit) {
-            return continuation == null || kind == TextKind.UNSPECIFIED && BARE_SPLIT_START.matcher(line).find()
-                    || !isSourceExpression(continuation.strip(), kind);
-        }
-        if (!kind.configuration() && continuation != null && SOURCE_CREDENTIAL_START.matcher(line).find()
-                && scanCredential(line, kind, followingLines) == Redaction.BLOCK) return true;
+        if (kind.configuration() && SPLIT_START.matcher(line).find()
+                || kind == TextKind.UNSPECIFIED && BARE_SPLIT_START.matcher(line).find()) return true;
+        if (scanCredential(line, kind, followingLines) == Redaction.BLOCK) return true;
         if (kind.source()) return false;
         var assignment = CONFIG_ASSIGNMENT.matcher(line);
         if (!assignment.find() || isSourceExpression(assignment.group(1).stripTrailing(), kind)) return false;
@@ -184,11 +181,11 @@ public final class ReviewPromptRedaction {
                 && !continuation.isBlank() && indentation(continuation) > valueIndentation;
     }
 
-    private boolean hasSensitiveOperatorContinuation(IntFunction<String> followingLines, QuoteSyntax syntax,
-            boolean inComment) {
+    private boolean hasSensitiveSourceContinuation(IntFunction<String> followingLines, QuoteSyntax syntax,
+            boolean inComment, boolean awaitingValue) {
         for (int offset = 1; ; offset++) {
             String line = followingLines.apply(offset);
-            if (line == null) return false;
+            if (line == null) return awaitingValue;
             String text = line.stripLeading();
             while (inComment || text.startsWith("/*")) {
                 int end = text.indexOf("*/", inComment ? 0 : 2);
@@ -198,13 +195,15 @@ public final class ReviewPromptRedaction {
             }
             if (inComment || text.isEmpty() || text.startsWith("//")
                     || syntax == QuoteSyntax.SOURCE && text.startsWith("#")) continue;
-            var operator = LEADING_OPERATOR.matcher(text);
-            if (!operator.lookingAt()) return false;
-            String operand = text.substring(operator.end()).strip();
-            var runtime = (operator.group(1) == null ? REFERENCE_CONTINUATION : METHOD_CONTINUATION).matcher(operand);
+            if (!awaitingValue) {
+                var operator = LEADING_OPERATOR.matcher(text);
+                if (!operator.lookingAt()) return false;
+                text = text.substring(operator.end()).strip();
+            }
+            var runtime = REFERENCE_CONTINUATION.matcher(text);
             if (!runtime.matches()) return true;
             if (runtime.group(1) != null) return false;
-            // Keep scanning chains of runtime references until the expression ends.
+            awaitingValue = false;
         }
     }
 
@@ -232,7 +231,15 @@ public final class ReviewPromptRedaction {
         if (result != Redaction.NONE || kind != TextKind.UNSPECIFIED || syntax != QuoteSyntax.YAML) return result;
         // An annotated source assignment can also look like a bare YAML key in path-free text.
         if (BARE_ANNOTATED_START.matcher(line).find()) {
-            result = scanCredential(line, QuoteSyntax.SOURCE, SOURCE_CREDENTIAL_START, followingLines);
+            String next = followingLines == null ? null : followingLines.apply(1);
+            for (int offset = 2; next != null && (next.isBlank() || next.stripLeading().startsWith("#")); offset++) {
+                next = followingLines.apply(offset);
+            }
+            // A sibling YAML key cannot supply the value of this mapping entry.
+            boolean yamlSibling = next != null && indentation(next) <= indentation(line)
+                    && YAML_MAPPING.matcher(next).find();
+            result = scanCredential(line, QuoteSyntax.SOURCE, SOURCE_CREDENTIAL_START,
+                    yamlSibling ? null : followingLines);
             if (result != Redaction.NONE) return result;
         }
         // A path-free mapping or array can also be JavaScript with source escapes or a template literal.
@@ -242,7 +249,8 @@ public final class ReviewPromptRedaction {
     }
 
     private QuoteSyntax quoteSyntax(String line, TextKind kind) {
-        if (kind == TextKind.YAML || kind == TextKind.UNSPECIFIED
+        if (kind == TextKind.YAML || kind == TextKind.CONFIG && FLOW_CONFIGURATION.matcher(line).find()
+                || kind == TextKind.UNSPECIFIED
                 && (YAML_MAPPING.matcher(line).find() || FLOW_CONFIGURATION.matcher(line).find())) return QuoteSyntax.YAML;
         if (kind == TextKind.JAVASCRIPT || kind == TextKind.UNSPECIFIED
                 && JAVASCRIPT_SNIPPET.matcher(line).find()) return QuoteSyntax.JAVASCRIPT;
@@ -326,6 +334,13 @@ public final class ReviewPromptRedaction {
             previous = end;
             i = end;
         }
+        // An empty match at the physical line boundary introduces a value in the following source.
+        if (hasAssignment && assignments.start(1) == line.length()) {
+            if (syntax == QuoteSyntax.YAML) return Redaction.BLOCK;
+            if (source && followingLines != null && hasSensitiveSourceContinuation(followingLines, syntax, false, true)) {
+                return Redaction.BLOCK;
+            }
+        }
         return result;
     }
 
@@ -401,7 +416,7 @@ public final class ReviewPromptRedaction {
             pendingOperand = "+\\,:?&|".indexOf(character) >= 0 || opensGroup;
         }
         return pendingOperand || groupDepth > 0
-                || followingLines != null && hasSensitiveOperatorContinuation(followingLines, syntax, inComment)
+                || followingLines != null && hasSensitiveSourceContinuation(followingLines, syntax, inComment, false)
                 ? Redaction.BLOCK : result;
     }
 
@@ -459,9 +474,10 @@ public final class ReviewPromptRedaction {
         for (int i = 0; i < lines.size(); i++) {
             String line = lines.get(i);
             int index = i;
-            if (startsAssignmentBlock(line, kind)
-                    || i + 1 < lines.size() && hasSensitiveContinuation(line,
-                            offset -> index + offset < lines.size() ? lines.get(index + offset) : null, kind)) return true;
+            boolean sensitive = i + 1 == lines.size() ? startsAssignmentBlock(line, kind)
+                    : hasSensitiveContinuation(line,
+                            offset -> index + offset < lines.size() ? lines.get(index + offset) : null, kind);
+            if (sensitive) return true;
         }
         return false;
     }

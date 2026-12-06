@@ -97,6 +97,11 @@ class ReviewPromptRedactionTest {
         "const token: string = decode(\n'syntheticTypedArgument');",
         "const password = prefix +\n'syntheticReferenceTail';",
         "String password = prefix\n    + \"syntheticContinuation\";",
+        "String password =\n    prefix\n    + \"syntheticDeferredValue\";",
+        "const token: string =\n    prefix\n    + \"syntheticDeferredValue\";",
+        "const settings = { password:\n    'syntheticDeferredValue' };",
+        "const settings = { password:\n    /* fixture */ prefix\n\n    + 'syntheticDeferredValue' };",
+        "{\"password\":\n    \"syntheticDeferredValue\"}",
         "String password = new StringBuilder()\n    .append(\"syntheticChainedValue\").toString();",
         "const password = credentialProvider\n    ?.unwrap('syntheticChainedValue');",
         "password: first\n\n  syntheticYamlContinuation",
@@ -160,6 +165,12 @@ class ReviewPromptRedactionTest {
                 redaction.redact("- password: fixture\n\n  owner: review-team"));
     }
 
+    @Test
+    void keepsYamlMappingSiblingsWhenAPlainValueLooksLikeATypeAnnotation() {
+        assertEquals("[REDACTED]\n\n  # fixture\n  owner: review-team",
+                redaction.redact("  password: String =\n\n  # fixture\n  owner: review-team"));
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"password = r'''closed'''", "password = '''closed'''", "password = \"\"\"closed\"\"\""})
     void preservesIndentedTextFollowingAClosedTripleQuotedCredential(String assignment) {
@@ -181,6 +192,9 @@ class ReviewPromptRedactionTest {
         "const token: string = tokenProvider.get();",
         "String password = prefix + tokenProvider.get();",
         "String password = prefix\n    + tokenProvider.get();",
+        "String password =\n    prefix\n    + tokenProvider.get();",
+        "const settings = { password:\n    tokenProvider.get() };",
+        "const settings = { password:\n    /* fixture */ prefix\n\n    + tokenProvider.get() };",
         "String password = builder\n    .append(runtimeToken).toString();",
         "const password = credentialProvider\n    ?.unwrap(vault.token())\n    .resolve(scope)",
         "const token = prefix\n    + runtimeToken\nconst result = calculateTotal()",

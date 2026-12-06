@@ -28,6 +28,7 @@ import java.sql.SQLException;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
+import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
@@ -1546,6 +1547,29 @@ class OpenAiDeepReviewIntegrationTest {
         assertEquals("[REDACTED]", sent.path("diff").path(1).path("text").asString());
         assertEquals("[REDACTED]", sent.path("diff").path(3).path("text").asString());
         assertFalse(submitted.get().contains("syntheticYamlCredential"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"src/Credentials.java", "config/settings.ts", "config/settings.json"})
+    void masksDeferredCredentialValuesInGuidanceAndTheDiff(String path) {
+        var original = input(approveBaseline());
+        var source = switch (path) {
+            case "src/Credentials.java" -> List.of("String password =", "    prefix", "    + \"syntheticDeferredJavaValue\";");
+            case "config/settings.ts" -> List.of("const settings = { password:", "'syntheticDeferredTsValue' };");
+            default -> List.of("{\"password\":", "\"syntheticDeferredJsonValue\"}");
+        };
+        guidanceFiles = Map.of("AGENTS.md", String.join("\n", source));
+        var diff = new ArrayList<>(original.diff());
+        for (int i = 0; i < source.size(); i++) diff.add(addedLine(path, i + 1, source.get(i)));
+        var input = new DeepReview.Input(PR, BASE, HEAD, original.expectedVersion(), 0, 1, diff, "");
+
+        assertEquals(COMPLETED, provider(Duration.ofSeconds(3), () -> {}).review(input).status());
+        var sent = JSON.readTree(JSON.readTree(submitted.get()).path("input").asString());
+        assertEquals("[REDACTED]", sent.path("repository_guidance").path(0).path("text").asString());
+        for (int i = 1; i < diff.size(); i++) {
+            assertEquals("[REDACTED]", sent.path("diff").path(i).path("text").asString());
+        }
+        assertFalse(submitted.get().contains("syntheticDeferred"));
     }
 
     @Test

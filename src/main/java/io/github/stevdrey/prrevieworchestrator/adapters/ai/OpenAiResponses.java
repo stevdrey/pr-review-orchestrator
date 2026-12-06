@@ -106,12 +106,11 @@ final class OpenAiResponses {
                 throw new IllegalArgumentException("Unsafe diff path");
             }
             String text = entry.getValue();
-            if (redaction.startsSensitiveBlock(location.path(), text)
-                    || redaction.hasSensitiveContinuationIn(location.path(), text, offset -> {
-                        long number = (long) location.line() + offset;
-                        return number > Integer.MAX_VALUE ? null
-                                : lines.get(new DeepReview.Location(location.path(), location.side(), (int) number));
-                    })) {
+            if (redaction.startsSensitiveBlock(location.path(), text, offset -> {
+                long number = (long) location.line() + offset;
+                return number > Integer.MAX_VALUE ? null
+                        : lines.get(new DeepReview.Location(location.path(), location.side(), (int) number));
+            })) {
                 sensitivePaths.add(location.path());
             }
         }
