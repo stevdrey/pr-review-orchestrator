@@ -1,12 +1,18 @@
 package io.github.stevdrey.prrevieworchestrator;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.jayway.jsonpath.JsonPath;
+import io.github.stevdrey.prrevieworchestrator.adapters.persistence.JdbcFixWorkerAttempts;
 import io.github.stevdrey.prrevieworchestrator.adapters.persistence.JdbcInstallationAuthorization;
+import io.github.stevdrey.prrevieworchestrator.application.ProposeFix.Approval;
+import io.github.stevdrey.prrevieworchestrator.application.ProposeFix.Status;
 import io.github.stevdrey.prrevieworchestrator.application.RepositoryAuthorization;
+import io.github.stevdrey.prrevieworchestrator.domain.PullRequestId;
 import io.github.stevdrey.prrevieworchestrator.domain.RepositoryScope;
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -18,6 +24,9 @@ import java.time.Duration;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import javax.sql.DataSource;
 import org.flywaydb.core.Flyway;
 import org.flywaydb.core.api.FlywayException;
@@ -31,6 +40,7 @@ import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.SingleConnectionDataSource;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
@@ -43,7 +53,7 @@ import org.testcontainers.utility.MountableFile;
 class DatabaseIntegrationTest {
     private static final String HEAD = "a".repeat(40);
     private static final String NEXT_HEAD = "b".repeat(40);
-    private static final int LATEST_MIGRATION = 32;
+    private static final int LATEST_MIGRATION = 33;
 
     @Container
     static final PostgreSQLContainer POSTGRES = new PostgreSQLContainer(DockerImageName.parse(Objects.requireNonNull(
@@ -118,6 +128,78 @@ class DatabaseIntegrationTest {
     }
 
     @Test
+    void fixWorkerReservationsEnforceOperatorScopeGlobalSlotReplayAndCleanup() throws Exception {
+        var jdbc = new JdbcTemplate(dataSource);
+        var scope = new RepositoryScope(303, 3003);
+        var store = new JdbcFixWorkerAttempts(jdbc, new DataSourceTransactionManager(dataSource),
+                new RepositoryAuthorization(Set.of(scope), new JdbcInstallationAuthorization(jdbc)));
+        String digest = "c".repeat(64);
+        String image = "sha256:" + digest;
+        var first = new Approval(new PullRequestId(scope, 1), HEAD, 123, digest, image);
+        var second = new Approval(new PullRequestId(scope, 2), HEAD, 123, digest, image);
+        var third = new Approval(new PullRequestId(scope, 3), HEAD, 123, digest, image);
+        var firstId = UUID.randomUUID();
+        var secondId = UUID.randomUUID();
+        var thirdId = UUID.randomUUID();
+
+        jdbc.update("INSERT INTO installations (installation_id, account_id) VALUES (303, 3)");
+        jdbc.update("INSERT INTO installation_repositories (installation_id, repository_id, enabled) VALUES (303, 3003, true)");
+        jdbc.update("""
+                INSERT INTO pr_review_states (installation_id, repository_id, pr_number, head_sha)
+                VALUES (303, 3003, 1, ?), (303, 3003, 2, ?), (303, 3003, 3, ?)
+                """, HEAD, HEAD, HEAD);
+        try {
+            assertFalse(store.reserve(firstId, first));
+            jdbc.update("INSERT INTO fix_worker_operators VALUES (303, 3003, session_user, 123)");
+            assertFalse(store.reserve(firstId, new Approval(first.pr(), NEXT_HEAD, 123, digest, image)));
+            assertFalse(store.reserve(firstId, new Approval(first.pr(), HEAD, 456, digest, image)));
+
+            boolean wonFirst;
+            try (var threads = Executors.newVirtualThreadPerTaskExecutor()) {
+                var start = new CountDownLatch(1);
+                var a = threads.submit(() -> {
+                    start.await();
+                    return store.reserve(firstId, first);
+                });
+                var b = threads.submit(() -> {
+                    start.await();
+                    return store.reserve(secondId, second);
+                });
+                start.countDown();
+                wonFirst = a.get(10, TimeUnit.SECONDS);
+                assertEquals(!wonFirst, b.get(10, TimeUnit.SECONDS));
+            }
+
+            var winner = wonFirst ? first : second;
+            var winnerId = wonFirst ? firstId : secondId;
+            var next = wonFirst ? second : first;
+            var nextId = wonFirst ? secondId : firstId;
+            jdbc.update("UPDATE pr_review_states SET head_sha = ? WHERE installation_id = 303 AND pr_number = ?",
+                    NEXT_HEAD, winner.pr().number());
+            assertEquals(Status.STALE, store.finish(winnerId, winner, Status.PROPOSED, digest));
+            assertNull(jdbc.queryForObject("SELECT patch_sha256 FROM fix_worker_attempts WHERE attempt_id = ?",
+                    String.class, winnerId));
+            jdbc.update("UPDATE pr_review_states SET head_sha = ? WHERE installation_id = 303 AND pr_number = ?",
+                    HEAD, winner.pr().number());
+            assertFalse(store.reserve(UUID.randomUUID(), winner));
+            assertTrue(store.reserve(nextId, next));
+            assertEquals(Status.CLEANUP_REQUIRED, store.finish(nextId, next, Status.CLEANUP_REQUIRED, null));
+            assertFalse(store.reserve(thirdId, third));
+            jdbc.update("UPDATE fix_worker_attempts SET status = 'RECOVERED' WHERE attempt_id = ?", nextId);
+            assertTrue(store.reserve(thirdId, third));
+            assertEquals(Status.PROPOSED, store.finish(thirdId, third, Status.PROPOSED, digest));
+            assertEquals(digest, jdbc.queryForObject("SELECT patch_sha256 FROM fix_worker_attempts WHERE attempt_id = ?",
+                    String.class, thirdId));
+        } finally {
+            jdbc.update("DELETE FROM fix_worker_attempts WHERE installation_id = 303");
+            jdbc.update("DELETE FROM fix_worker_operators WHERE installation_id = 303");
+            jdbc.update("DELETE FROM pr_review_states WHERE installation_id = 303");
+            jdbc.update("DELETE FROM installation_repositories WHERE installation_id = 303");
+            jdbc.update("DELETE FROM installations WHERE installation_id = 303");
+        }
+    }
+
+    @Test
     void healthEndpointReportsUpWithPostgres() throws Exception {
         var request = HttpRequest.newBuilder(URI.create("http://localhost:" + port + "/actuator/health"))
                 .timeout(Duration.ofSeconds(10))
@@ -174,6 +256,7 @@ class DatabaseIntegrationTest {
         assertEquals(1, count("SELECT count(*) FROM flyway_schema_history WHERE version = '30' AND type = 'SQL' AND success"));
         assertEquals(1, count("SELECT count(*) FROM flyway_schema_history WHERE version = '31' AND type = 'SQL' AND success"));
         assertEquals(1, count("SELECT count(*) FROM flyway_schema_history WHERE version = '32' AND type = 'SQL' AND success"));
+        assertEquals(1, count("SELECT count(*) FROM flyway_schema_history WHERE version = '33' AND type = 'SQL' AND success"));
         assertTrue(flyway.validateWithResult().validationSuccessful);
         assertTrue(flyway.getConfiguration().isCleanDisabled());
         assertThrows(FlywayException.class, flyway::clean);
@@ -305,7 +388,7 @@ class DatabaseIntegrationTest {
                     legacy, "101/1001/7/" + HEAD + "/BASELINE/codex", HEAD);
 
             var latest = Flyway.configure().dataSource(dataSource).schemas(schema).defaultSchema(schema).load();
-            assertEquals(1, latest.migrate().migrationsExecuted);
+            assertEquals(LATEST_MIGRATION - 31, latest.migrate().migrationsExecuted);
             assertEquals(2, jdbc.queryForObject("""
                     SELECT count(*) FROM guidance_upgrade_fixture.review_requests
                     WHERE id IN (?, ?) AND state = 'ATTEMPTED' AND deep_guidance IS NULL

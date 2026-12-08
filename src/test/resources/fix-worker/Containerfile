@@ -1,0 +1,3 @@
+FROM docker.io/library/alpine:3
+ENV IMAGE_TEST_SECRET=synthetic
+COPY --chmod=0755 fix-worker /usr/local/bin/fix-worker

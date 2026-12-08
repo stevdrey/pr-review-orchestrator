@@ -32,7 +32,7 @@ flowchart TB
 - `adapters/persistence`: PostgreSQL, Flyway, transactional inbox/outbox.
 - `adapters/ai`: optional OpenAI and Claude review decision adapters.
 - `adapters/mcp`: opt-in [MCP tools](../development/mcp-tools.md) for scoped inspection and local pause.
-- `worker`: async dispatcher / isolated fix execution, only after authorization.
+- `worker`: async dispatcher and an [opt-in offline fix runner](../development/fix-worker.md) for explicitly approved operator inputs.
 - `observability`: trace, structured audit metadata, provider latency/cost metrics.
 
 ## Consistency and idempotency

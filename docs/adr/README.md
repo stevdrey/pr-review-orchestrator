@@ -15,6 +15,7 @@ ADRs capture persistent architectural intent. **Accepted** means the decision is
 | [0009](0009-versioned-repository-review-policy.md) | Versioned repository review policy and local operator controls | Accepted for the local operator boundary. |
 | [0010](0010-managed-review-branch.md) | Managed review branch and durable head-change exclusion | Accepted for the isolated pilot. |
 | [0011](0011-repository-review-guidance.md) | Base-pinned repository review guidance and egress approval | Accepted for opt-in deep review. |
+| [0012](0012-ephemeral-fix-worker.md) | Disposable offline worker for approved fix proposals | Accepted for the local operator path. |
 
 ## Writing a new ADR
 
