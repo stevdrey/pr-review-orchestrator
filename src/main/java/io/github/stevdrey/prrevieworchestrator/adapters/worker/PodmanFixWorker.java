@@ -79,8 +79,9 @@ public final class PodmanFixWorker implements ProposeFix.Worker {
             BooleanSupplier enabled) {
         var created = invoke(createArgs(name, imageId, hooks, seccomp), EMPTY, CONTROL_BYTES, CONTROL_SECONDS, enabled);
         if (!created.stopped()) return new Result(CLEANUP_REQUIRED);
+        // The attached input is a binary archive and must reach the worker unchanged.
         var execution = created.failure() == null
-                ? invoke(List.of("start", "--attach", "--interactive", "--sig-proxy=false", name),
+                ? invoke(List.of("start", "--attach", "--interactive", "--detach-keys=", "--sig-proxy=false", name),
                         source, ProposeFix.MAX_PATCH_BYTES, runSeconds, enabled)
                 : created;
         // Kill and remove by the reserved name even if attach failed or the client was interrupted.

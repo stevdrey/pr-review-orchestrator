@@ -8,6 +8,9 @@ import io.github.stevdrey.prrevieworchestrator.application.ProposeFix;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
@@ -23,7 +26,12 @@ class PodmanFixWorkerTest {
 
     @Test
     void streamsOnlyBoundedPatchBytesAndRemovesContainer() throws Exception {
-        var result = run("patch", () -> true);
+        byte[] binary = new byte[128 * 1024];
+        Arrays.fill(binary, (byte) 0xa5);
+        binary[0] = 0;
+        Files.write(staging.resolve("source.bin"), binary);
+        Files.writeString(staging.resolve("source.sha256"), ProposeFix.sha256(binary) + "  source.bin\n");
+        var result = run("patch", () -> true, "source.bin", "source.sha256");
         assertEquals(PROPOSED, result.status());
         assertTrue(new String(result.patch(), StandardCharsets.UTF_8).endsWith("-old\n+new\n"));
         assertEquals(NO_PATCH, run("none", () -> true).status());
@@ -38,9 +46,11 @@ class PodmanFixWorkerTest {
         assertEquals(DISABLED, run("wait", () -> System.nanoTime() < until).status());
     }
 
-    private ProposeFix.Result run(String source, BooleanSupplier enabled) throws Exception {
+    private ProposeFix.Result run(String source, BooleanSupplier enabled, String... extraFiles) throws Exception {
         Files.writeString(staging.resolve("mode.txt"), source);
-        var archive = new ProcessBuilder("tar", "-C", staging.toString(), "-cf", "-", "mode.txt").start();
+        var tar = new ArrayList<>(List.of("tar", "-C", staging.toString(), "-cf", "-", "mode.txt"));
+        tar.addAll(List.of(extraFiles));
+        var archive = new ProcessBuilder(tar).start();
         byte[] bytes = archive.getInputStream().readNBytes(ProposeFix.MAX_SOURCE_BYTES + 1);
         assertTrue(archive.waitFor(5, TimeUnit.SECONDS));
         assertEquals(0, archive.exitValue());
