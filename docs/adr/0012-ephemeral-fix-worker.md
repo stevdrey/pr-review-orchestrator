@@ -16,6 +16,8 @@ Apply a private network namespace with loopback only, private PID and user names
 
 PostgreSQL records the permit before launch, limits execution to one active attempt per deployment database and consumes the installation/repository/PR/head key once. Uncertain cleanup retains the slot. Settlement checks the local head and authority before releasing a patch. Application of a patch and any GitHub write require a separate authorized workflow.
 
+The operator and recovery database roles are specified in [ADR 0013](0013-fix-worker-database-roles.md).
+
 ## Consequences
 
 The worker connection carries no GitHub App, user OAuth, OpenAI or Claude credentials. A trusted operator handles archive provenance and image review. The VM and OCI stack remain part of the trust boundary against hostile code. Images must bundle any dependencies needed offline. PostgreSQL retains metadata and hashes. The private output file is untrusted and can contain source from the input.

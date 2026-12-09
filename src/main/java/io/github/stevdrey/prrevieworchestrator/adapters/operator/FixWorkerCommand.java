@@ -1,7 +1,6 @@
 package io.github.stevdrey.prrevieworchestrator.adapters.operator;
 
 import io.github.stevdrey.prrevieworchestrator.adapters.persistence.JdbcFixWorkerAttempts;
-import io.github.stevdrey.prrevieworchestrator.adapters.persistence.JdbcInstallationAuthorization;
 import io.github.stevdrey.prrevieworchestrator.adapters.worker.PodmanFixWorker;
 import io.github.stevdrey.prrevieworchestrator.application.ProposeFix;
 import io.github.stevdrey.prrevieworchestrator.application.ProposeFix.Approval;
@@ -9,6 +8,7 @@ import io.github.stevdrey.prrevieworchestrator.application.RepositoryAuthorizati
 import io.github.stevdrey.prrevieworchestrator.config.RepositoryAuthorizationConfiguration;
 import io.github.stevdrey.prrevieworchestrator.domain.PullRequestId;
 import io.github.stevdrey.prrevieworchestrator.domain.RepositoryScope;
+import io.github.stevdrey.prrevieworchestrator.ports.InstallationAuthorization;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
@@ -21,7 +21,9 @@ import java.util.function.BooleanSupplier;
 import org.springframework.boot.WebApplicationType;
 import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
 import org.springframework.boot.builder.SpringApplicationBuilder;
+import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
+import org.springframework.core.env.Environment;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.PlatformTransactionManager;
 
@@ -32,8 +34,19 @@ public final class FixWorkerCommand {
     private FixWorkerCommand() {}
 
     @EnableAutoConfiguration
-    @Import({RepositoryAuthorizationConfiguration.class, JdbcInstallationAuthorization.class})
-    static class OperatorContext {}
+    @Import(RepositoryAuthorizationConfiguration.class)
+    static class OperatorContext {
+        @Bean
+        JdbcFixWorkerAttempts fixWorkerAttempts(JdbcTemplate jdbc, PlatformTransactionManager transactions) {
+            return new JdbcFixWorkerAttempts(jdbc, transactions);
+        }
+
+        @Bean
+        InstallationAuthorization fixWorkerAuthorization(JdbcFixWorkerAttempts attempts, Environment environment) {
+            return scope -> attempts.operatorAllowed(scope,
+                    environment.getRequiredProperty(PREFIX + "operator-id", Long.class));
+        }
+    }
 
     public static int run(String[] args) {
         if (args.length != 4 || !args[0].matches("[0-9a-f]{40}|[0-9a-f]{64}")
@@ -67,8 +80,7 @@ public final class FixWorkerCommand {
                 throw new IllegalArgumentException("INVALID_FIX_ARTIFACT_PATH");
             }
             var auth = context.getBean(RepositoryAuthorization.class);
-            var store = new JdbcFixWorkerAttempts(context.getBean(JdbcTemplate.class),
-                    context.getBean(PlatformTransactionManager.class), auth);
+            var store = context.getBean(JdbcFixWorkerAttempts.class);
             var executor = new ProposeFix(auth, store,
                     new PodmanFixWorker(env.getProperty(PREFIX + "timeout-seconds", Integer.class, 60)), enabled);
             try (var input = Files.newInputStream(archive, LinkOption.NOFOLLOW_LINKS)) {

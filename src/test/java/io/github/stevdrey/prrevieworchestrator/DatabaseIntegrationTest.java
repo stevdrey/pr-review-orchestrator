@@ -2,6 +2,7 @@ package io.github.stevdrey.prrevieworchestrator;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -21,6 +22,7 @@ import java.net.http.HttpResponse;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.time.Duration;
+import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
@@ -33,14 +35,17 @@ import org.flywaydb.core.api.FlywayException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalServerPort;
+import org.springframework.dao.DataAccessException;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.jdbc.datasource.SingleConnectionDataSource;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
@@ -53,7 +58,7 @@ import org.testcontainers.utility.MountableFile;
 class DatabaseIntegrationTest {
     private static final String HEAD = "a".repeat(40);
     private static final String NEXT_HEAD = "b".repeat(40);
-    private static final int LATEST_MIGRATION = 33;
+    private static final int LATEST_MIGRATION = 34;
 
     @Container
     static final PostgreSQLContainer POSTGRES = new PostgreSQLContainer(DockerImageName.parse(Objects.requireNonNull(
@@ -131,8 +136,13 @@ class DatabaseIntegrationTest {
     void fixWorkerReservationsEnforceOperatorScopeGlobalSlotReplayAndCleanup() throws Exception {
         var jdbc = new JdbcTemplate(dataSource);
         var scope = new RepositoryScope(303, 3003);
-        var store = new JdbcFixWorkerAttempts(jdbc, new DataSourceTransactionManager(dataSource),
-                new RepositoryAuthorization(Set.of(scope), new JdbcInstallationAuthorization(jdbc)));
+        var operatorData = fixWorkerLogin("issue35_operator");
+        var operator = new JdbcTemplate(operatorData);
+        var store = new JdbcFixWorkerAttempts(operator, new DataSourceTransactionManager(operatorData));
+        var peerData = fixWorkerLogin("issue35_peer");
+        var peer = new JdbcFixWorkerAttempts(new JdbcTemplate(peerData), new DataSourceTransactionManager(peerData));
+        var adminData = fixWorkerLogin("issue35_recovery");
+        var admin = new JdbcTemplate(adminData);
         String digest = "c".repeat(64);
         String image = "sha256:" + digest;
         var first = new Approval(new PullRequestId(scope, 1), HEAD, 123, digest, image);
@@ -142,15 +152,51 @@ class DatabaseIntegrationTest {
         var secondId = UUID.randomUUID();
         var thirdId = UUID.randomUUID();
 
+        jdbc.execute("CREATE ROLE issue35_operator LOGIN PASSWORD 'fix-worker-fixture-only'");
+        jdbc.execute("CREATE ROLE issue35_peer LOGIN PASSWORD 'fix-worker-fixture-only'");
+        jdbc.execute("CREATE ROLE issue35_recovery LOGIN PASSWORD 'fix-worker-fixture-only'");
+        jdbc.execute("GRANT USAGE ON SCHEMA public TO issue35_operator, issue35_peer, issue35_recovery");
+        jdbc.execute("""
+                GRANT EXECUTE ON FUNCTION fix_worker_operator_allowed(bigint, bigint, bigint),
+                    reserve_fix_worker_attempt(uuid, bigint, bigint, integer, text, bigint, text, text),
+                    finish_fix_worker_attempt(uuid, bigint, bigint, integer, text, bigint, text, text)
+                TO issue35_operator, issue35_peer
+                """);
+        jdbc.execute("GRANT EXECUTE ON FUNCTION recover_fix_worker_attempt(uuid) TO issue35_recovery");
+
         jdbc.update("INSERT INTO installations (installation_id, account_id) VALUES (303, 3)");
-        jdbc.update("INSERT INTO installation_repositories (installation_id, repository_id, enabled) VALUES (303, 3003, true)");
+        jdbc.update("""
+                INSERT INTO installation_repositories (installation_id, repository_id, enabled)
+                VALUES (303, 3003, true), (303, 3004, true)
+                """);
         jdbc.update("""
                 INSERT INTO pr_review_states (installation_id, repository_id, pr_number, head_sha)
-                VALUES (303, 3003, 1, ?), (303, 3003, 2, ?), (303, 3003, 3, ?)
-                """, HEAD, HEAD, HEAD);
+                VALUES (303, 3003, 1, ?), (303, 3003, 2, ?), (303, 3003, 3, ?), (303, 3004, 1, ?)
+                """, HEAD, HEAD, HEAD, HEAD);
         try {
+            for (String table : List.of("fix_worker_attempts", "fix_worker_operators", "installations",
+                    "installation_repositories", "pr_review_states", "repository_review_policy_versions")) {
+                assertJdbcState("42501", () -> operator.queryForList("SELECT * FROM " + table));
+            }
+            assertJdbcState("42501", () -> operator.update("UPDATE fix_worker_operators SET operator_id = operator_id"));
+            assertJdbcState("42501", () -> operator.update("UPDATE fix_worker_attempts SET status = status"));
+            assertJdbcState("42501", () -> operator.update("INSERT INTO fix_worker_attempts DEFAULT VALUES"));
+            assertJdbcState("42501", () -> operator.queryForObject(
+                    "SELECT fix_worker_target_current(303, 3003, 1, ?, 123)", Boolean.class, HEAD));
+            assertJdbcState("42501", () -> new JdbcFixWorkerAttempts(admin, new DataSourceTransactionManager(adminData))
+                    .reserve(firstId, first));
+
+            assertFalse(store.operatorAllowed(scope, 123));
             assertFalse(store.reserve(firstId, first));
-            jdbc.update("INSERT INTO fix_worker_operators VALUES (303, 3003, session_user, 123)");
+            jdbc.update("""
+                    INSERT INTO fix_worker_operators VALUES (303, 3003, 'issue35_operator', 123),
+                        (303, 3003, 'issue35_peer', 123)
+                    """);
+            assertTrue(store.operatorAllowed(scope, 123));
+            assertFalse(store.operatorAllowed(scope, 456));
+            var otherScope = new RepositoryScope(303, 3004);
+            assertFalse(store.operatorAllowed(otherScope, 123));
+            assertFalse(store.reserve(firstId, new Approval(new PullRequestId(otherScope, 1), HEAD, 123, digest, image)));
             assertFalse(store.reserve(firstId, new Approval(first.pr(), NEXT_HEAD, 123, digest, image)));
             assertFalse(store.reserve(firstId, new Approval(first.pr(), HEAD, 456, digest, image)));
 
@@ -174,29 +220,109 @@ class DatabaseIntegrationTest {
             var winnerId = wonFirst ? firstId : secondId;
             var next = wonFirst ? second : first;
             var nextId = wonFirst ? secondId : firstId;
-            jdbc.update("UPDATE pr_review_states SET head_sha = ? WHERE installation_id = 303 AND pr_number = ?",
-                    NEXT_HEAD, winner.pr().number());
+            assertThrows(IllegalStateException.class, () -> peer.finish(winnerId, winner, Status.NO_PATCH, null));
+            assertJdbcState("23514", () -> operator.queryForObject("""
+                    SELECT finish_fix_worker_attempt(?, 303, 3003, ?, ?, 123, 'RECOVERED', NULL)
+                    """, String.class, winnerId, winner.pr().number(), HEAD));
+            jdbc.update("""
+                    UPDATE pr_review_states SET head_sha = ?
+                    WHERE installation_id = 303 AND repository_id = 3003 AND pr_number = ?
+                    """, NEXT_HEAD, winner.pr().number());
             assertEquals(Status.STALE, store.finish(winnerId, winner, Status.PROPOSED, digest));
             assertNull(jdbc.queryForObject("SELECT patch_sha256 FROM fix_worker_attempts WHERE attempt_id = ?",
                     String.class, winnerId));
-            jdbc.update("UPDATE pr_review_states SET head_sha = ? WHERE installation_id = 303 AND pr_number = ?",
-                    HEAD, winner.pr().number());
+            jdbc.update("""
+                    UPDATE pr_review_states SET head_sha = ?
+                    WHERE installation_id = 303 AND repository_id = 3003 AND pr_number = ?
+                    """, HEAD, winner.pr().number());
             assertFalse(store.reserve(UUID.randomUUID(), winner));
             assertTrue(store.reserve(nextId, next));
             assertEquals(Status.CLEANUP_REQUIRED, store.finish(nextId, next, Status.CLEANUP_REQUIRED, null));
+            assertJdbcState("42501", () -> operator.queryForObject(
+                    "SELECT recover_fix_worker_attempt(?)", Boolean.class, nextId));
             assertFalse(store.reserve(thirdId, third));
-            jdbc.update("UPDATE fix_worker_attempts SET status = 'RECOVERED' WHERE attempt_id = ?", nextId);
+            assertTrue(admin.queryForObject("SELECT recover_fix_worker_attempt(?)", Boolean.class, nextId));
+            assertFalse(admin.queryForObject("SELECT recover_fix_worker_attempt(?)", Boolean.class, nextId));
+            assertFalse(store.reserve(UUID.randomUUID(), next));
             assertTrue(store.reserve(thirdId, third));
             assertEquals(Status.PROPOSED, store.finish(thirdId, third, Status.PROPOSED, digest));
             assertEquals(digest, jdbc.queryForObject("SELECT patch_sha256 FROM fix_worker_attempts WHERE attempt_id = ?",
                     String.class, thirdId));
+            assertEquals("issue35_operator", jdbc.queryForObject(
+                    "SELECT operator_role FROM fix_worker_attempts WHERE attempt_id = ?", String.class, thirdId));
+            var newer = new Approval(third.pr(), NEXT_HEAD, 123, digest, image);
+            jdbc.update("UPDATE pr_review_states SET head_sha = ? WHERE installation_id = 303 AND pr_number = 3", NEXT_HEAD);
+            var revokedId = UUID.randomUUID();
+            assertTrue(store.reserve(revokedId, newer));
+            jdbc.update("DELETE FROM fix_worker_operators WHERE database_role = 'issue35_operator'");
+            assertEquals(Status.STALE, store.finish(revokedId, newer, Status.PROPOSED, digest));
+            assertNull(jdbc.queryForObject("SELECT patch_sha256 FROM fix_worker_attempts WHERE attempt_id = ?",
+                    String.class, revokedId));
         } finally {
             jdbc.update("DELETE FROM fix_worker_attempts WHERE installation_id = 303");
             jdbc.update("DELETE FROM fix_worker_operators WHERE installation_id = 303");
             jdbc.update("DELETE FROM pr_review_states WHERE installation_id = 303");
             jdbc.update("DELETE FROM installation_repositories WHERE installation_id = 303");
             jdbc.update("DELETE FROM installations WHERE installation_id = 303");
+            for (String role : List.of("issue35_operator", "issue35_peer", "issue35_recovery")) {
+                jdbc.execute("DROP OWNED BY " + role);
+                jdbc.execute("DROP ROLE " + role);
+            }
         }
+    }
+
+    @Test
+    void v33FixWorkerAuditRemainsProtectedEvenWithLegacyPrivileges() {
+        String schema = "fix_worker_upgrade_fixture";
+        var jdbc = new JdbcTemplate(dataSource);
+        var legacy = new JdbcTemplate(fixWorkerLogin("issue35_legacy"));
+        var attempt = UUID.randomUUID();
+        jdbc.execute("CREATE ROLE issue35_legacy LOGIN PASSWORD 'fix-worker-fixture-only'");
+        try {
+            Flyway.configure().dataSource(dataSource).schemas(schema).defaultSchema(schema).target("33").load().migrate();
+            jdbc.execute("GRANT USAGE ON SCHEMA fix_worker_upgrade_fixture TO issue35_legacy");
+            jdbc.execute("GRANT SELECT ON fix_worker_upgrade_fixture.fix_worker_attempts TO issue35_legacy");
+            jdbc.execute("GRANT UPDATE (status, finished_at) ON fix_worker_upgrade_fixture.fix_worker_attempts TO issue35_legacy");
+            jdbc.update("INSERT INTO fix_worker_upgrade_fixture.installations (installation_id, account_id) VALUES (303, 3)");
+            jdbc.update("""
+                    INSERT INTO fix_worker_upgrade_fixture.installation_repositories (installation_id, repository_id)
+                    VALUES (303, 3003)
+                    """);
+            jdbc.update("""
+                    INSERT INTO fix_worker_upgrade_fixture.pr_review_states (installation_id, repository_id, pr_number, head_sha)
+                    VALUES (303, 3003, 1, ?)
+                    """, HEAD);
+            jdbc.update("""
+                    INSERT INTO fix_worker_upgrade_fixture.fix_worker_attempts (attempt_id, installation_id, repository_id,
+                        pr_number, head_sha, operator_id, archive_sha256, image_id)
+                    VALUES (?, 303, 3003, 1, ?, 123, repeat('c', 64), 'sha256:' || repeat('c', 64))
+                    """, attempt, HEAD);
+            String visible = "SELECT count(*) FROM fix_worker_upgrade_fixture.fix_worker_attempts";
+            assertEquals(1, legacy.queryForObject(visible, Integer.class));
+
+            var latest = Flyway.configure().dataSource(dataSource).schemas(schema).defaultSchema(schema).load();
+            assertEquals(LATEST_MIGRATION - 33, latest.migrate().migrationsExecuted);
+            assertEquals(0, legacy.queryForObject(visible, Integer.class));
+            assertEquals(0, legacy.update("UPDATE fix_worker_upgrade_fixture.fix_worker_attempts SET status = status"));
+            assertEquals("RUNNING", jdbc.queryForObject(
+                    "SELECT status FROM fix_worker_upgrade_fixture.fix_worker_attempts WHERE attempt_id = ?", String.class, attempt));
+            assertNull(jdbc.queryForObject(
+                    "SELECT operator_role FROM fix_worker_upgrade_fixture.fix_worker_attempts WHERE attempt_id = ?", String.class, attempt));
+            assertTrue(jdbc.queryForObject("SELECT fix_worker_upgrade_fixture.recover_fix_worker_attempt(?)",
+                    Boolean.class, attempt));
+        } finally {
+            jdbc.execute("DROP SCHEMA IF EXISTS fix_worker_upgrade_fixture CASCADE");
+            jdbc.execute("DROP ROLE issue35_legacy");
+        }
+    }
+
+    private DriverManagerDataSource fixWorkerLogin(String role) {
+        return new DriverManagerDataSource(POSTGRES.getJdbcUrl(), role, "fix-worker-fixture-only");
+    }
+
+    private void assertJdbcState(String state, Executable action) {
+        var failure = assertThrows(DataAccessException.class, action);
+        assertEquals(state, assertInstanceOf(SQLException.class, failure.getMostSpecificCause()).getSQLState());
     }
 
     @Test
@@ -257,6 +383,7 @@ class DatabaseIntegrationTest {
         assertEquals(1, count("SELECT count(*) FROM flyway_schema_history WHERE version = '31' AND type = 'SQL' AND success"));
         assertEquals(1, count("SELECT count(*) FROM flyway_schema_history WHERE version = '32' AND type = 'SQL' AND success"));
         assertEquals(1, count("SELECT count(*) FROM flyway_schema_history WHERE version = '33' AND type = 'SQL' AND success"));
+        assertEquals(1, count("SELECT count(*) FROM flyway_schema_history WHERE version = '34' AND type = 'SQL' AND success"));
         assertTrue(flyway.validateWithResult().validationSuccessful);
         assertTrue(flyway.getConfiguration().isCleanDisabled());
         assertThrows(FlywayException.class, flyway::clean);
