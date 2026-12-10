@@ -133,6 +133,8 @@ public final class PodmanFixWorker implements ProposeFix.Worker {
             environment.put("DBUS_SESSION_BUS_ADDRESS", "unix:path=" + runtime + "/bus");
         }
 
+        // Start the launcher deadline before Podman can start its own native container timer.
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(seconds);
         Process process;
         try {
             process = builder.start();
@@ -156,9 +158,13 @@ public final class PodmanFixWorker implements ProposeFix.Worker {
         Status failure = WORKER_FAILED;
         boolean interrupted = false;
         try {
-            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(seconds);
-            while (enabled.getAsBoolean() && System.nanoTime() - deadline < 0) {
-                boolean exited = process.waitFor(50, TimeUnit.MILLISECONDS);
+            while (enabled.getAsBoolean()) {
+                long remaining = deadline - System.nanoTime();
+                if (remaining <= 0) break;
+                boolean exited = process.waitFor(Math.min(remaining, TimeUnit.MILLISECONDS.toNanos(50)),
+                        TimeUnit.NANOSECONDS);
+                // Podman can report the native timeout as a nonzero exit during the last wait.
+                if (System.nanoTime() - deadline >= 0) break;
                 if (reader.isDone() && reader.get().length > outputLimit) {
                     failure = OUTPUT_LIMIT;
                     break;
