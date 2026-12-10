@@ -86,7 +86,10 @@ public final class FixWorkerCommand {
                     new PodmanFixWorker(env.getProperty(PREFIX + "timeout-seconds", Integer.class, 60)), enabled);
             try (var input = Files.newInputStream(archive, LinkOption.NOFOLLOW_LINKS)) {
                 var result = executor.execute(approval, input);
-                if (result.patch() != null) writePatch(destination, result.patch());
+                if (result.patch() != null) {
+                    if (!enabled.getAsBoolean()) return report(ProposeFix.Status.DISABLED);
+                    writePatch(destination, result.patch());
+                }
                 return report(result.status());
             }
         } catch (AuthorizationDenied denied) {

@@ -6,7 +6,7 @@
 
 Use a dedicated Linux worker VM and a dedicated unprivileged OS account, with rootless Podman at `/usr/bin/podman`, delegated cgroup v2 controllers, a distribution seccomp profile and SELinux or AppArmor enabled. Keep the VM free of production checkout, container registry login, GitHub and model credentials. Trust and review the host's Podman/OCI configurations and installed runtime. Limit host network access to the scoped database connection and provision worker images separately. Qualify the exact host and runtime before admitting repository code.
 
-Apply migrations through V34 using the regular migrator. The same database owner must own the worker tables and functions. Provision a dedicated CLI login and a separate administrator login for recovery. Give each login database connection and schema usage privileges plus execution rights on its functions. Keep the worker tables and the other orchestration tables under their existing owners. The CLI uses the authenticated PostgreSQL login and the configured operator ID to match the grant for the installation and repository. See [ADR 0013](../adr/0013-fix-worker-database-roles.md).
+Apply migrations through V35 using the regular migrator. The same database owner must own the worker tables and functions. Provision a dedicated CLI login and a separate administrator login for recovery. Give each login database connection and schema usage privileges plus execution rights on its functions. Keep the worker tables and the other orchestration tables under their existing owners. The CLI uses the authenticated PostgreSQL login and the configured operator ID to match the grant for the installation and repository. See [ADR 0013](../adr/0013-fix-worker-database-roles.md).
 
 Example grants for the `public` schema, a CLI login named `pro_fix_alice` and a recovery login named `pro_fix_recovery`.
 
@@ -22,7 +22,7 @@ INSERT INTO public.fix_worker_operators (installation_id, repository_id, databas
 VALUES (101, 1001, 'pro_fix_alice', 42);
 ```
 
-If upgrading a V33 pilot, remove the permit and stop the old launchers before migration. Retire the old worker login and remove its worker-related table grants, including grants on shared control-plane tables, before switching to a dedicated function-only login. V34 retains earlier audit rows and their consumed SHA keys. Outstanding V33 attempts require administrator recovery after cleanup.
+If upgrading a V33 pilot, remove the permit and stop the old launchers before migration. Retire the old worker login and remove its worker-related table grants, including grants on shared control-plane tables, before switching to a dedicated function-only login. V34 and V35 revoke legacy relation and column grants on the worker tables and preserve earlier audit rows and consumed SHA keys. Outstanding V33 attempts require administrator recovery after cleanup.
 
 Preload one reviewed image. Pin the full local image ID in the form `sha256:<64 hex digits>`. Package a fixed executable at `/usr/local/bin/fix-worker`. It receives the raw source tar over stdin, extracts only inside the container and writes a proposal to stdout. Exit zero with empty stdout for no proposal. Use stderr for diagnostics, which the runner discards. Prebundle dependencies. Treat the image configuration, entry point and any commands the image runs as part of image review. Never embed credentials.
 
@@ -57,7 +57,7 @@ java -jar build/libs/pr-review-orchestrator-0.1.0-SNAPSHOT.jar \
   propose-fix "$approved_head" "$archive_sha256" "$source_tar" "$new_patch_path"
 ```
 
-An active installation, allowlisted repository, matching database operator, matching local head, and absence of repository or PR holds are required. The result file is created with mode 0600 and must be a new path. Read the patch as untrusted data and verify the live PR head again before using the proposal. The audit hashes attest accepted bytes. The operator may need to investigate local artifact I/O even when the database records `PROPOSED`.
+An active installation, allowlisted repository, matching database operator, matching local head, and absence of repository or PR holds are required. The result file is created with mode 0600 and must be a new path. Read the patch as untrusted data and verify the live PR head again before using the proposal. An audit result of `PROPOSED` attests to accepted bytes. The launcher checks the permit after settlement and again before opening the output file. If the permit is absent at either check, the command reports `DISABLED` and withholds the file. Settlement remains durable and the SHA stays consumed. Artifact I/O may also fail after the database accepts a proposal.
 
 ## Budgets, kill switch and recovery
 
@@ -68,7 +68,7 @@ An active installation, allowlisted repository, matching database operator, matc
 
 ## Verification and provider boundaries
 
-The normal Gradle suite exercises application approval gates, digest binding, PostgreSQL migrations, exact-head settlement, replay and concurrent reservations. Tests also connect as separate PostgreSQL operators and a recovery administrator to verify role and attempt ownership boundaries. The optional rootless host fixture tests the real container flags, bounded output, timeouts, cancellation and cleanup.
+The normal Gradle suite exercises application approval gates, digest binding, PostgreSQL migrations, exact-head settlement, replay and concurrent reservations. Tests also connect as separate PostgreSQL operators and a recovery administrator to verify role and attempt ownership boundaries. The optional rootless host fixture checks the real container flags, binary file integrity, successful early stdin termination, bounded output, timeouts, cancellation and cleanup.
 
 ```sh
 fixture_id=$(podman build --network=none --pull=never -q \

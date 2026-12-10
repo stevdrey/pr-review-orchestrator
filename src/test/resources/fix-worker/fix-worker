@@ -17,12 +17,23 @@ test "$(cat /sys/fs/cgroup/pids.max)" = 64
 set -- $(cat /sys/fs/cgroup/cpu.max)
 test "$1" = "$2"
 
-tar -xf -
+emit_patch() {
+    printf '%s\n' 'diff --git a/example.txt b/example.txt' '--- a/example.txt' '+++ b/example.txt' \
+        '@@ -1 +1 @@' '-old' '+new'
+}
+
+# Early modes use the first tar header as a fixture selector and deliberately leave the payload unread.
+dd iflag=fullblock bs=512 count=1 of=/tmp/first-header 2>/dev/null
+case "$(head -c 100 /tmp/first-header | tr -d '\000')" in
+    early-no-patch) exit 0 ;;
+    early-patch) emit_patch; exit 0 ;;
+esac
+
+{ cat /tmp/first-header; cat; } | tar -xf -
 case "$(cat mode.txt)" in
     patch)
         sha256sum -c source.sha256 >&2
-        printf '%s\n' 'diff --git a/example.txt b/example.txt' '--- a/example.txt' '+++ b/example.txt' \
-            '@@ -1 +1 @@' '-old' '+new'
+        emit_patch
         ;;
     overflow) head -c 600000 /dev/zero ;;
     wait) sleep 60 ;;

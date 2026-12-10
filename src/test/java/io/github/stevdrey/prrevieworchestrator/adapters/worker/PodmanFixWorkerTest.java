@@ -46,9 +46,26 @@ class PodmanFixWorkerTest {
         assertEquals(DISABLED, run("wait", () -> System.nanoTime() < until).status());
     }
 
+    @Test
+    void acceptsASuccessfulWorkerThatReadsOnlyTheArchiveHeader() throws Exception {
+        Files.write(staging.resolve("unused.bin"), new byte[4 * 1024 * 1024]);
+        Files.createFile(staging.resolve("early-no-patch"));
+        Files.createFile(staging.resolve("early-patch"));
+        assertEquals(NO_PATCH, runArchive(() -> true, "early-no-patch", "unused.bin").status());
+        var result = runArchive(() -> true, "early-patch", "unused.bin");
+        assertEquals(PROPOSED, result.status());
+        assertTrue(new String(result.patch(), StandardCharsets.UTF_8).endsWith("-old\n+new\n"));
+    }
+
     private ProposeFix.Result run(String source, BooleanSupplier enabled, String... extraFiles) throws Exception {
         Files.writeString(staging.resolve("mode.txt"), source);
-        var tar = new ArrayList<>(List.of("tar", "-C", staging.toString(), "-cf", "-", "mode.txt"));
+        var files = new ArrayList<>(List.of("mode.txt"));
+        files.addAll(List.of(extraFiles));
+        return runArchive(enabled, files.toArray(String[]::new));
+    }
+
+    private ProposeFix.Result runArchive(BooleanSupplier enabled, String... extraFiles) throws Exception {
+        var tar = new ArrayList<>(List.of("tar", "-C", staging.toString(), "-cf", "-"));
         tar.addAll(List.of(extraFiles));
         var archive = new ProcessBuilder(tar).start();
         byte[] bytes = archive.getInputStream().readNBytes(ProposeFix.MAX_SOURCE_BYTES + 1);

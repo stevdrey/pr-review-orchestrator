@@ -14,6 +14,9 @@ import io.github.stevdrey.prrevieworchestrator.domain.PullRequestId;
 import io.github.stevdrey.prrevieworchestrator.domain.RepositoryScope;
 import java.io.ByteArrayInputStream;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.jupiter.api.Test;
 
@@ -84,5 +87,52 @@ class ProposeFixTest {
         });
         when(attempts.finish(any(), eq(approval), eq(DISABLED), isNull())).thenReturn(DISABLED);
         assertEquals(DISABLED, service.execute(approval, new ByteArrayInputStream(source)).status());
+    }
+
+    @Test
+    void killSwitchDuringSettlementWithholdsThePatchWithoutResettling() throws Exception {
+        var entered = new CountDownLatch(1);
+        var settled = new CountDownLatch(1);
+        byte[] patch = {4};
+        when(attempts.reserve(any(), eq(approval))).thenReturn(true);
+        when(worker.run(any(), any(), any(), any())).thenReturn(new Result(PROPOSED, patch));
+        when(attempts.finish(any(), eq(approval), eq(PROPOSED), eq(ProposeFix.sha256(patch)))).thenAnswer(call -> {
+            entered.countDown();
+            assertTrue(settled.await(5, TimeUnit.SECONDS));
+            return PROPOSED;
+        });
+        var execution = new FutureTask<>(() -> service.execute(approval, new ByteArrayInputStream(source)));
+        Thread.startVirtualThread(execution);
+        try {
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            permit.set(false);
+        } finally {
+            settled.countDown();
+        }
+        assertEquals(new Result(DISABLED), execution.get(5, TimeUnit.SECONDS));
+        verify(attempts, times(1)).finish(any(), eq(approval), eq(PROPOSED), eq(ProposeFix.sha256(patch)));
+        verify(attempts, times(1)).finish(any(), any(), any(), any());
+    }
+
+    @Test
+    void releasesAnAcceptedPatchWhileEnabled() throws Exception {
+        byte[] patch = {4};
+        when(attempts.reserve(any(), eq(approval))).thenReturn(true);
+        when(worker.run(any(), any(), any(), any())).thenReturn(new Result(PROPOSED, patch));
+        when(attempts.finish(any(), eq(approval), eq(PROPOSED), eq(ProposeFix.sha256(patch)))).thenReturn(PROPOSED);
+        var result = service.execute(approval, new ByteArrayInputStream(source));
+        assertEquals(PROPOSED, result.status());
+        assertArrayEquals(patch, result.patch());
+    }
+
+    @Test
+    void killSwitchDuringSettlementPreservesUncertainCleanup() throws Exception {
+        when(attempts.reserve(any(), eq(approval))).thenReturn(true);
+        when(worker.run(any(), any(), any(), any())).thenReturn(new Result(CLEANUP_REQUIRED));
+        when(attempts.finish(any(), eq(approval), eq(CLEANUP_REQUIRED), isNull())).thenAnswer(call -> {
+            permit.set(false);
+            return CLEANUP_REQUIRED;
+        });
+        assertEquals(new Result(CLEANUP_REQUIRED), service.execute(approval, new ByteArrayInputStream(source)));
     }
 }

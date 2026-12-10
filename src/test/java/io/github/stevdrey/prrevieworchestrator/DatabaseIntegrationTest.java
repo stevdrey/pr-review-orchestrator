@@ -58,7 +58,7 @@ import org.testcontainers.utility.MountableFile;
 class DatabaseIntegrationTest {
     private static final String HEAD = "a".repeat(40);
     private static final String NEXT_HEAD = "b".repeat(40);
-    private static final int LATEST_MIGRATION = 34;
+    private static final int LATEST_MIGRATION = 35;
 
     @Container
     static final PostgreSQLContainer POSTGRES = new PostgreSQLContainer(DockerImageName.parse(Objects.requireNonNull(
@@ -278,11 +278,18 @@ class DatabaseIntegrationTest {
         var legacy = new JdbcTemplate(fixWorkerLogin("issue35_legacy"));
         var attempt = UUID.randomUUID();
         jdbc.execute("CREATE ROLE issue35_legacy LOGIN PASSWORD 'fix-worker-fixture-only'");
+        jdbc.execute("CREATE ROLE issue35_column_only LOGIN");
         try {
             Flyway.configure().dataSource(dataSource).schemas(schema).defaultSchema(schema).target("33").load().migrate();
             jdbc.execute("GRANT USAGE ON SCHEMA fix_worker_upgrade_fixture TO issue35_legacy");
             jdbc.execute("GRANT SELECT, TRUNCATE ON fix_worker_upgrade_fixture.fix_worker_attempts TO issue35_legacy");
             jdbc.execute("GRANT UPDATE (status, finished_at) ON fix_worker_upgrade_fixture.fix_worker_attempts TO issue35_legacy");
+            jdbc.execute("GRANT UPDATE (status) ON fix_worker_upgrade_fixture.fix_worker_attempts TO issue35_column_only");
+            jdbc.execute("GRANT SELECT (operator_id) ON fix_worker_upgrade_fixture.fix_worker_operators TO issue35_column_only");
+            jdbc.execute("GRANT SELECT (archive_sha256) ON fix_worker_upgrade_fixture.fix_worker_attempts TO PUBLIC");
+            assertTrue(hasFixWorkerColumnGrant(jdbc, "fix_worker_attempts", "status", "UPDATE"));
+            assertTrue(hasFixWorkerColumnGrant(jdbc, "fix_worker_operators", "operator_id", "SELECT"));
+            assertTrue(hasFixWorkerColumnGrant(jdbc, "fix_worker_attempts", "archive_sha256", "SELECT"));
             jdbc.update("INSERT INTO fix_worker_upgrade_fixture.installations (installation_id, account_id) VALUES (303, 3)");
             jdbc.update("""
                     INSERT INTO fix_worker_upgrade_fixture.installation_repositories (installation_id, repository_id)
@@ -306,6 +313,13 @@ class DatabaseIntegrationTest {
             assertJdbcState("42501", () -> legacy.queryForObject(visible, Integer.class));
             assertJdbcState("42501", () -> legacy.update("UPDATE fix_worker_upgrade_fixture.fix_worker_attempts SET status = status"));
             assertJdbcState("42501", () -> legacy.execute("TRUNCATE fix_worker_upgrade_fixture.fix_worker_attempts"));
+            assertFalse(hasFixWorkerColumnGrant(jdbc, "fix_worker_attempts", "status", "UPDATE"));
+            assertFalse(hasFixWorkerColumnGrant(jdbc, "fix_worker_operators", "operator_id", "SELECT"));
+            assertFalse(hasFixWorkerColumnGrant(jdbc, "fix_worker_attempts", "archive_sha256", "SELECT"));
+            assertTrue(jdbc.queryForObject("""
+                    SELECT has_column_privilege(current_user, 'fix_worker_upgrade_fixture.fix_worker_attempts',
+                        'status', 'UPDATE')
+                    """, Boolean.class));
             assertEquals("RUNNING", jdbc.queryForObject(
                     "SELECT status FROM fix_worker_upgrade_fixture.fix_worker_attempts WHERE attempt_id = ?", String.class, attempt));
             assertNull(jdbc.queryForObject(
@@ -314,8 +328,14 @@ class DatabaseIntegrationTest {
                     Boolean.class, attempt));
         } finally {
             jdbc.execute("DROP SCHEMA IF EXISTS fix_worker_upgrade_fixture CASCADE");
+            jdbc.execute("DROP ROLE issue35_column_only");
             jdbc.execute("DROP ROLE issue35_legacy");
         }
+    }
+
+    private boolean hasFixWorkerColumnGrant(JdbcTemplate jdbc, String table, String column, String access) {
+        return jdbc.queryForObject("SELECT has_column_privilege('issue35_column_only', ?, ?, ?)",
+                Boolean.class, "fix_worker_upgrade_fixture." + table, column, access);
     }
 
     private DriverManagerDataSource fixWorkerLogin(String role) {
@@ -386,6 +406,7 @@ class DatabaseIntegrationTest {
         assertEquals(1, count("SELECT count(*) FROM flyway_schema_history WHERE version = '32' AND type = 'SQL' AND success"));
         assertEquals(1, count("SELECT count(*) FROM flyway_schema_history WHERE version = '33' AND type = 'SQL' AND success"));
         assertEquals(1, count("SELECT count(*) FROM flyway_schema_history WHERE version = '34' AND type = 'SQL' AND success"));
+        assertEquals(1, count("SELECT count(*) FROM flyway_schema_history WHERE version = '35' AND type = 'SQL' AND success"));
         assertTrue(flyway.validateWithResult().validationSuccessful);
         assertTrue(flyway.getConfiguration().isCleanDisabled());
         assertThrows(FlywayException.class, flyway::clean);

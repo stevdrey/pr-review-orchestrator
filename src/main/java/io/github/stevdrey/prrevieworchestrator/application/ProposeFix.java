@@ -84,7 +84,9 @@ public final class ProposeFix {
         if (result.patch() != null && !enabled.getAsBoolean()) result = new Result(Status.DISABLED);
         var patchHash = result.patch() == null ? null : sha256(result.patch());
         var status = attempts.finish(id, approval, result.status(), patchHash);
-        return status == result.status() ? result : new Result(status);
+        if (status != result.status()) return new Result(status);
+        // Settlement can block. Its audit describes acceptance, while the permit still governs release.
+        return result.patch() != null && !enabled.getAsBoolean() ? new Result(Status.DISABLED) : result;
     }
 
     public static String sha256(byte[] bytes) {
