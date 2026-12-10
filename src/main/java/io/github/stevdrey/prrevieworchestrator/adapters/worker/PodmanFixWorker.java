@@ -101,7 +101,8 @@ public final class PodmanFixWorker implements ProposeFix.Worker {
     private List<String> createArgs(String name, String imageId, Path hooks, Path seccomp) {
         return List.of("--hooks-dir=" + hooks, "create", "--name=" + name, "--pull=never", "--interactive",
                 "--network=none", "--no-hosts", "--ipc=none", "--pid=private",
-                "--userns=auto", "--user=65532:65532", "--cap-drop=all", "--security-opt=no-new-privileges",
+                "--userns=auto", "--user=65532:65532", "--privileged=false", "--cap-drop=all",
+                "--security-opt=no-new-privileges",
                 "--security-opt=seccomp=" + seccomp,
                 "--cgroups=enabled", "--cgroupns=private", "--cpus=1", "--memory=512m", "--memory-swap=512m",
                 "--pids-limit=64", "--ulimit=core=0:0", "--timeout=" + runSeconds,
@@ -123,6 +124,8 @@ public final class PodmanFixWorker implements ProposeFix.Worker {
         var environment = builder.environment();
         var runtime = environment.get("XDG_RUNTIME_DIR");
         environment.clear();
+        // Podman also imports bind mounts and privilege defaults from containers.conf.
+        environment.put("CONTAINERS_CONF", "/dev/null");
         environment.put("HOME", System.getProperty("user.home"));
         environment.put("PATH", "/usr/bin:/bin");
         if (runtime != null) {

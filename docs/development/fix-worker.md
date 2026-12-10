@@ -4,7 +4,9 @@
 
 ## Provisioning
 
-Use a dedicated Linux worker VM and a dedicated unprivileged OS account, with rootless Podman at `/usr/bin/podman`, delegated cgroup v2 controllers, a distribution seccomp profile and SELinux or AppArmor enabled. Keep the VM free of production checkout, container registry login, GitHub and model credentials. Trust and review the host's Podman/OCI configurations and installed runtime. Limit host network access to the scoped database connection and provision worker images separately. Qualify the exact host and runtime before admitting repository code.
+Use a dedicated Linux worker VM and a dedicated unprivileged OS account, with rootless Podman at `/usr/bin/podman`, delegated cgroup v2 controllers, a distribution seccomp profile and SELinux or AppArmor enabled. Keep the VM free of production checkout, container registry login, GitHub and model credentials. Limit host network access to the scoped database connection and provision worker images separately.
+
+The launcher uses Podman's built-in defaults with `CONTAINERS_CONF=/dev/null` and explicitly sets `--privileged=false`. Provision the rootless image store through the account's normal storage configuration. Review the installed runtime and storage configuration. Qualify the exact host and runtime before admitting repository code, including the effective enforcing SELinux label or AppArmor profile inside the worker.
 
 Apply migrations through V35 using the regular migrator. The same database owner must own the worker tables and functions. Provision a dedicated CLI login and a separate administrator login for recovery. Give each login database connection and schema usage privileges plus execution rights on its functions. Keep the worker tables and the other orchestration tables under their existing owners. The CLI uses the authenticated PostgreSQL login and the configured operator ID to match the grant for the installation and repository. See [ADR 0013](../adr/0013-fix-worker-database-roles.md).
 
