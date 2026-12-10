@@ -81,14 +81,14 @@ public final class PodmanFixWorker implements ProposeFix.Worker {
         if (!created.stopped()) return new Result(CLEANUP_REQUIRED);
         // The attached input is a binary archive and must reach the worker unchanged.
         var execution = created.failure() == null
-                ? invoke(List.of("start", "--attach", "--interactive", "--detach-keys=", "--sig-proxy=false", name),
+                ? invoke(List.of("--hooks-dir=" + hooks, "start", "--attach", "--interactive", "--detach-keys=", "--sig-proxy=false", name),
                         source, ProposeFix.MAX_PATCH_BYTES, runSeconds, enabled)
                 : created;
         // Kill and remove by the reserved name even if attach failed or the client was interrupted.
         boolean interrupted = Thread.interrupted();
         CommandResult removed;
         try {
-            removed = invoke(List.of("rm", "--force", "--ignore", "--time=0", name),
+            removed = invoke(List.of("--hooks-dir=" + hooks, "rm", "--force", "--ignore", "--time=0", name),
                     EMPTY, CONTROL_BYTES, CONTROL_SECONDS, () -> true);
         } finally {
             if (interrupted) Thread.currentThread().interrupt();
@@ -161,9 +161,9 @@ public final class PodmanFixWorker implements ProposeFix.Worker {
                     break;
                 }
                 if (exited && reader.isDone() && writer.isDone()) {
-                    writer.get();
-                    return process.exitValue() == 0 ? new CommandResult(reader.get(), null, true)
-                            : CommandResult.failed(WORKER_FAILED, true);
+                    // A worker that exits 0 may stop reading stdin early, so a broken pipe is not a failure.
+                    if (process.exitValue() != 0) return CommandResult.failed(WORKER_FAILED, true);
+                    return new CommandResult(reader.get(), null, true);
                 }
             }
             if (failure != OUTPUT_LIMIT) failure = enabled.getAsBoolean() ? TIMED_OUT : DISABLED;

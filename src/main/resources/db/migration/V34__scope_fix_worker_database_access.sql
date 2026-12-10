@@ -2,10 +2,29 @@
 -- but only recovery can release an outstanding legacy attempt.
 ALTER TABLE fix_worker_attempts ADD COLUMN operator_role name;
 
--- A prior direct grant cannot expose or mutate these rows. Keep the functions owned by the table owner.
+-- Revoke every prior direct grant: RLS does not cover TRUNCATE. RLS remains a second layer.
+-- Keep the functions owned by the table owner.
 ALTER TABLE fix_worker_operators ENABLE ROW LEVEL SECURITY;
 ALTER TABLE fix_worker_attempts ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON fix_worker_operators, fix_worker_attempts FROM PUBLIC;
+DO $$
+DECLARE
+    legacy record;
+BEGIN
+    FOR legacy IN
+        SELECT DISTINCT c.relname, r.rolname
+        FROM pg_catalog.pg_class c
+        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+        CROSS JOIN LATERAL pg_catalog.aclexplode(c.relacl) a
+        JOIN pg_catalog.pg_roles r ON r.oid = a.grantee
+        WHERE n.nspname = '${flyway:defaultSchema}'
+            AND c.relname IN ('fix_worker_operators', 'fix_worker_attempts')
+            AND a.grantee <> c.relowner
+    LOOP
+        EXECUTE format('REVOKE ALL ON %I.%I FROM %I CASCADE', '${flyway:defaultSchema}', legacy.relname, legacy.rolname);
+    END LOOP;
+END;
+$$;
 
 CREATE FUNCTION fix_worker_operator_allowed(p_installation bigint, p_repository bigint, p_operator bigint)
 RETURNS boolean LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$

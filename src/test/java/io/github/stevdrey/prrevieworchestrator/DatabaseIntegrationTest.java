@@ -281,7 +281,7 @@ class DatabaseIntegrationTest {
         try {
             Flyway.configure().dataSource(dataSource).schemas(schema).defaultSchema(schema).target("33").load().migrate();
             jdbc.execute("GRANT USAGE ON SCHEMA fix_worker_upgrade_fixture TO issue35_legacy");
-            jdbc.execute("GRANT SELECT ON fix_worker_upgrade_fixture.fix_worker_attempts TO issue35_legacy");
+            jdbc.execute("GRANT SELECT, TRUNCATE ON fix_worker_upgrade_fixture.fix_worker_attempts TO issue35_legacy");
             jdbc.execute("GRANT UPDATE (status, finished_at) ON fix_worker_upgrade_fixture.fix_worker_attempts TO issue35_legacy");
             jdbc.update("INSERT INTO fix_worker_upgrade_fixture.installations (installation_id, account_id) VALUES (303, 3)");
             jdbc.update("""
@@ -302,8 +302,10 @@ class DatabaseIntegrationTest {
 
             var latest = Flyway.configure().dataSource(dataSource).schemas(schema).defaultSchema(schema).load();
             assertEquals(LATEST_MIGRATION - 33, latest.migrate().migrationsExecuted);
-            assertEquals(0, legacy.queryForObject(visible, Integer.class));
-            assertEquals(0, legacy.update("UPDATE fix_worker_upgrade_fixture.fix_worker_attempts SET status = status"));
+            // Direct grants are revoked; RLS alone would not stop TRUNCATE.
+            assertJdbcState("42501", () -> legacy.queryForObject(visible, Integer.class));
+            assertJdbcState("42501", () -> legacy.update("UPDATE fix_worker_upgrade_fixture.fix_worker_attempts SET status = status"));
+            assertJdbcState("42501", () -> legacy.execute("TRUNCATE fix_worker_upgrade_fixture.fix_worker_attempts"));
             assertEquals("RUNNING", jdbc.queryForObject(
                     "SELECT status FROM fix_worker_upgrade_fixture.fix_worker_attempts WHERE attempt_id = ?", String.class, attempt));
             assertNull(jdbc.queryForObject(

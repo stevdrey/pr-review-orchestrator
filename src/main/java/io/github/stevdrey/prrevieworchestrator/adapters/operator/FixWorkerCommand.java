@@ -6,6 +6,7 @@ import io.github.stevdrey.prrevieworchestrator.application.ProposeFix;
 import io.github.stevdrey.prrevieworchestrator.application.ProposeFix.Approval;
 import io.github.stevdrey.prrevieworchestrator.application.RepositoryAuthorization;
 import io.github.stevdrey.prrevieworchestrator.config.RepositoryAuthorizationConfiguration;
+import io.github.stevdrey.prrevieworchestrator.domain.AuthorizationDenied;
 import io.github.stevdrey.prrevieworchestrator.domain.PullRequestId;
 import io.github.stevdrey.prrevieworchestrator.domain.RepositoryScope;
 import io.github.stevdrey.prrevieworchestrator.ports.InstallationAuthorization;
@@ -88,6 +89,8 @@ public final class FixWorkerCommand {
                 if (result.patch() != null) writePatch(destination, result.patch());
                 return report(result.status());
             }
+        } catch (AuthorizationDenied denied) {
+            return report(ProposeFix.Status.REJECTED);
         } catch (IOException | RuntimeException failure) {
             System.err.println("FIX_WORKER_UNAVAILABLE");
             return 1;
