@@ -44,6 +44,8 @@ Issue #33 adds [opt-in GitHub finding publication](development/finding-publicati
 
 Issue #34 adds [base-pinned repository review guidance](development/repository-review-guidance.md) for OpenAI Responses deep review, including deterministic skill selection, redaction, scoped egress approval and durable provenance.
 
+Issue #35 adds an [opt-in isolated fix worker](development/fix-worker.md) for one operator-approved PR archive and an offline patch proposal. The worker has container resource limits, a kill switch and durable admission and audit. Automated CI diagnosis and patch approval remain separate.
+
 | Phase | Priority | Outcome | Exit condition |
 | --- | --- | --- | --- |
 | [EPIC 1](https://github.com/stevdrey/pr-review-orchestrator/issues/1) — Foundations & GitHub App | P0 | Java 27 / Spring Boot skeleton, Postgres/Flyway, verified GitHub webhooks, durable event inbox | Replay and unauthorized events do not cause duplicate/unauthorized actions |

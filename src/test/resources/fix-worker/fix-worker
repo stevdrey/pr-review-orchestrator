@@ -1,0 +1,42 @@
+#!/bin/sh
+set -eu
+
+test "$(id -u)" -eq 65532
+test -z "${FIX_WORKER_HOST_CANARY+x}${IMAGE_TEST_SECRET+x}"
+test ! -e /run/docker.sock
+test ! -e /run/podman/podman.sock
+test ! -e /run/fix-worker-host-canary
+test "$(ls /sys/class/net)" = lo
+grep -Eq '^CapEff:[[:space:]]+0+$' /proc/self/status
+grep -Eq '^NoNewPrivs:[[:space:]]+1$' /proc/self/status
+grep -Eq '^Seccomp:[[:space:]]+2$' /proc/self/status
+awk '$5 == "/" && $6 ~ /^ro(,|$)/ { ok=1 } END { exit !ok }' /proc/self/mountinfo
+test "$(cat /sys/fs/cgroup/memory.max)" = 536870912
+test "$(cat /sys/fs/cgroup/memory.swap.max)" = 0
+test "$(cat /sys/fs/cgroup/pids.max)" = 64
+set -- $(cat /sys/fs/cgroup/cpu.max)
+test "$1" = "$2"
+
+emit_patch() {
+    printf '%s\n' 'diff --git a/example.txt b/example.txt' '--- a/example.txt' '+++ b/example.txt' \
+        '@@ -1 +1 @@' '-old' '+new'
+}
+
+# Early modes use the first tar header as a fixture selector and deliberately leave the payload unread.
+dd iflag=fullblock bs=512 count=1 of=/tmp/first-header 2>/dev/null
+case "$(head -c 100 /tmp/first-header | tr -d '\000')" in
+    early-no-patch) exit 0 ;;
+    early-patch) emit_patch; exit 0 ;;
+esac
+
+{ cat /tmp/first-header; cat; } | tar -xf -
+case "$(cat mode.txt)" in
+    patch)
+        sha256sum -c source.sha256 >&2
+        emit_patch
+        ;;
+    overflow) head -c 600000 /dev/zero ;;
+    wait) sleep 60 ;;
+    none) ;;
+    *) exit 1 ;;
+esac
