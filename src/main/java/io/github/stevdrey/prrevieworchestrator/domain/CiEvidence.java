@@ -44,6 +44,13 @@ public record CiEvidence(UUID id, PullRequestId pr, String headSha, Set<Dependen
 
     public Ci status() {
         if (!complete || required.isEmpty()) return Ci.UNKNOWN;
+        var current = currentRuns();
+        if (current.containsValue(Ci.FAILED)) return Ci.FAILED;
+        if (current.size() != required.size() || current.containsValue(Ci.UNKNOWN)) return Ci.UNKNOWN;
+        return current.containsValue(Ci.PENDING) ? Ci.PENDING : Ci.PASSED;
+    }
+
+    private HashMap<Dependency, Ci> currentRuns() {
         var current = new HashMap<Dependency, Ci>();
         for (Run run : runs) {
             if (headSha.equals(run.headSha()) && required.contains(run.dependency())) {
@@ -51,8 +58,13 @@ public record CiEvidence(UUID id, PullRequestId pr, String headSha, Set<Dependen
                 current.merge(run.dependency(), run.status(), (first, duplicate) -> Ci.UNKNOWN);
             }
         }
-        if (current.containsValue(Ci.FAILED)) return Ci.FAILED;
-        if (current.size() != required.size() || current.containsValue(Ci.UNKNOWN)) return Ci.UNKNOWN;
-        return current.containsValue(Ci.PENDING) ? Ci.PENDING : Ci.PASSED;
+        return current;
+    }
+
+    public List<Long> failedWorkflows() {
+        if (!complete) return List.of();
+        return currentRuns().entrySet().stream()
+                .filter(entry -> entry.getValue() == Ci.FAILED && entry.getKey() instanceof Workflow)
+                .map(entry -> ((Workflow) entry.getKey()).workflowId()).sorted().toList();
     }
 }

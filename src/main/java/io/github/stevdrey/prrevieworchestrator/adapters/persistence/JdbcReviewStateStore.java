@@ -112,7 +112,19 @@ public class JdbcReviewStateStore implements ReviewStateStore {
     PullRequestReview reconcileCiLocked(long expectedVersion, CiEvidence evidence) {
         var command = new ReviewTransition(evidence.id(), expectedVersion, evidence.headSha(),
                 Action.RECONCILE_CI, null, observationGates(evidence.status()));
-        return applyLocked(evidence.pr(), command, null);
+        var next = applyLocked(evidence.pr(), command, null);
+        if (next.ci() == Ci.FAILED) {
+            var workflowIds = evidence.failedWorkflows();
+            if (!workflowIds.isEmpty()) {
+                var pr = evidence.pr();
+                jdbc.update("""
+                        UPDATE pr_review_transitions SET failed_workflow_ids = ?
+                        WHERE (installation_id, repository_id, pr_number, transition_id) = (?, ?, ?, ?)
+                        """, workflowIds.toArray(Long[]::new), pr.scope().installationId(),
+                        pr.scope().repositoryId(), pr.number(), evidence.id());
+            }
+        }
+        return next;
     }
 
     PullRequestReview stopLocked(PullRequestReview current, Intervention intervention) {

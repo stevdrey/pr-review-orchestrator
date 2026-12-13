@@ -2,6 +2,7 @@ package io.github.stevdrey.prrevieworchestrator.adapters.operator;
 
 import io.github.stevdrey.prrevieworchestrator.adapters.persistence.JdbcFixWorkerAttempts;
 import io.github.stevdrey.prrevieworchestrator.adapters.worker.PodmanFixWorker;
+import io.github.stevdrey.prrevieworchestrator.application.ProposeCiFix;
 import io.github.stevdrey.prrevieworchestrator.application.ProposeFix;
 import io.github.stevdrey.prrevieworchestrator.application.ProposeFix.Approval;
 import io.github.stevdrey.prrevieworchestrator.application.RepositoryAuthorization;
@@ -18,6 +19,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.util.Set;
+import java.util.UUID;
 import java.util.function.BooleanSupplier;
 import org.springframework.boot.WebApplicationType;
 import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
@@ -49,10 +51,12 @@ public final class FixWorkerCommand {
         }
     }
 
-    public static int run(String[] args) {
-        if (args.length != 4 || !args[0].matches("[0-9a-f]{40}|[0-9a-f]{64}")
+    public static int run(String[] args, boolean ciRepair) {
+        if (args.length != (ciRepair ? 6 : 4) || !args[0].matches("[0-9a-f]{40}|[0-9a-f]{64}")
                 || !args[1].matches("[0-9a-f]{64}")) {
-            System.err.println("USAGE: propose-fix <head-sha> <archive-sha256> <source.tar> <new-patch-file>");
+            System.err.println(ciRepair
+                    ? "USAGE: propose-ci-fix <head-sha> <archive-sha256> <source.tar> <new-patch-file> <observation-uuid> <diagnosis>"
+                    : "USAGE: propose-fix <head-sha> <archive-sha256> <source.tar> <new-patch-file>");
             return 2;
         }
         try (var context = new SpringApplicationBuilder(OperatorContext.class).web(WebApplicationType.NONE)
@@ -60,7 +64,8 @@ public final class FixWorkerCommand {
                 .properties("spring.flyway.enabled=false", "spring.main.banner-mode=off", "logging.level.root=OFF")
                 .run()) {
             var env = context.getEnvironment();
-            if (!env.getProperty(PREFIX + "enabled", Boolean.class, false)) {
+            if (!env.getProperty(PREFIX + "enabled", Boolean.class, false)
+                    || ciRepair && !env.getProperty(PREFIX + "ci-repair.enabled", Boolean.class, false)) {
                 return report(ProposeFix.Status.DISABLED);
             }
             var permit = Path.of(env.getRequiredProperty(PREFIX + "permit-file"));
@@ -82,10 +87,11 @@ public final class FixWorkerCommand {
             }
             var auth = context.getBean(RepositoryAuthorization.class);
             var store = context.getBean(JdbcFixWorkerAttempts.class);
-            var executor = new ProposeFix(auth, store,
-                    new PodmanFixWorker(env.getProperty(PREFIX + "timeout-seconds", Integer.class, 60)), enabled);
+            var worker = new PodmanFixWorker(env.getProperty(PREFIX + "timeout-seconds", Integer.class, 60));
             try (var input = Files.newInputStream(archive, LinkOption.NOFOLLOW_LINKS)) {
-                var result = executor.execute(approval, input);
+                var result = ciRepair
+                        ? new ProposeCiFix(auth, store, worker, enabled).execute(ciApproval(env, approval, args), input)
+                        : new ProposeFix(auth, store, worker, enabled).execute(approval, input);
                 if (result.patch() != null) {
                     if (!enabled.getAsBoolean()) return report(ProposeFix.Status.DISABLED);
                     writePatch(destination, result.patch());
@@ -98,6 +104,14 @@ public final class FixWorkerCommand {
             System.err.println("FIX_WORKER_UNAVAILABLE");
             return 1;
         }
+    }
+
+    private static ProposeCiFix.Repair ciApproval(Environment env, Approval approval, String[] args) {
+        String ci = PREFIX + "ci-repair.";
+        return new ProposeCiFix.Repair(approval, UUID.fromString(args[4]),
+                env.getRequiredProperty(ci + "workflow-id", Long.class), ProposeCiFix.Diagnosis.valueOf(args[5]),
+                env.getRequiredProperty(ci + "test-profile"), env.getRequiredProperty(ci + "verifier-image-id"),
+                Set.of(env.getRequiredProperty(ci + "files", String[].class)));
     }
 
     private static int report(ProposeFix.Status status) {

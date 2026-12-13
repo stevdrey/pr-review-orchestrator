@@ -33,3 +33,5 @@ jobs:
         run: ./gradlew build
       - name: Test spike tools offline
         run: python3 -B -m unittest discover -s docs/spikes/tests -p 'test_issue_*.py'
+      - name: Test the offline CI repair verifier
+        run: python3 -B -m unittest discover -s ops/ci-repair
