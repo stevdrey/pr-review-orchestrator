@@ -44,9 +44,12 @@ public final class PodmanFixWorker implements ProposeFix.Worker, ProposeCiFix.Wo
         if (source.length > ProposeFix.MAX_SOURCE_BYTES || payload.length > ProposeFix.MAX_PATCH_BYTES) {
             throw new IllegalArgumentException("INVALID_WORKER_INPUT");
         }
-        byte[] input = ByteBuffer.allocate(Integer.BYTES + source.length + payload.length)
+        return run(id, imageId, stageInput(source, payload), enabled, stage);
+    }
+
+    static byte[] stageInput(byte[] source, byte[] payload) {
+        return ByteBuffer.allocate(Integer.BYTES + source.length + payload.length)
                 .putInt(source.length).put(source).put(payload).array();
-        return run(id, imageId, input, enabled, stage);
     }
 
     private Result run(UUID id, String imageId, byte[] input, BooleanSupplier enabled, Stage stage) {
@@ -120,7 +123,7 @@ public final class PodmanFixWorker implements ProposeFix.Worker, ProposeCiFix.Wo
         return execution.output().length == 0 ? new Result(NO_PATCH) : new Result(PROPOSED, execution.output());
     }
 
-    private Result verificationResult(Stage stage, byte[] output) {
+    static Result verificationResult(Stage stage, byte[] output) {
         return new Result(switch (new String(output, StandardCharsets.US_ASCII)) {
             case "CI_FAILED\n" -> stage == Stage.BASELINE ? CI_REPRODUCED : TEST_FAILED;
             case "CI_PASSED\n" -> stage == Stage.BASELINE ? NOT_REPRODUCED : CI_VERIFIED;

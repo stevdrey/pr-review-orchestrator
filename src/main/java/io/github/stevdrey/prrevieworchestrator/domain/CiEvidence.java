@@ -62,9 +62,17 @@ public record CiEvidence(UUID id, PullRequestId pr, String headSha, Set<Dependen
     }
 
     public List<Long> failedWorkflows() {
+        return workflows(Ci.FAILED);
+    }
+
+    public List<Long> passedWorkflows() {
+        return workflows(Ci.PASSED);
+    }
+
+    private List<Long> workflows(Ci status) {
         if (!complete) return List.of();
         return currentRuns().entrySet().stream()
-                .filter(entry -> entry.getValue() == Ci.FAILED && entry.getKey() instanceof Workflow)
+                .filter(entry -> entry.getValue() == status && entry.getKey() instanceof Workflow)
                 .map(entry -> ((Workflow) entry.getKey()).workflowId()).sorted().toList();
     }
 }

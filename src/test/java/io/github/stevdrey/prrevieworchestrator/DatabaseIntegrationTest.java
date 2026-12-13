@@ -56,6 +56,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.jdbc.datasource.SingleConnectionDataSource;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.postgresql.PostgreSQLContainer;
@@ -292,24 +293,8 @@ class DatabaseIntegrationTest {
         var lifecycle = new ReviewLifecycle(new JdbcReviewStateStore(jdbc, new DataSourceTransactionManager(dataSource)),
                 new RepositoryAuthorization(Set.of(scope), new JdbcInstallationAuthorization(jdbc)));
 
-        jdbc.execute("CREATE ROLE issue36_operator LOGIN PASSWORD 'fix-worker-fixture-only'");
         try {
-            jdbc.execute("""
-                    GRANT EXECUTE ON FUNCTION reserve_ci_repair(uuid, bigint, bigint, integer, text,
-                        bigint, text, text, uuid, bigint, text, text, text),
-                        finish_ci_repair(uuid, bigint, bigint, integer, text, bigint, text, text),
-                        finish_fix_worker_attempt(uuid, bigint, bigint, integer, text, bigint, text, text)
-                    TO issue36_operator
-                    """);
-            jdbc.update("INSERT INTO installations (installation_id, account_id) VALUES (360, 36)");
-            jdbc.update("""
-                    INSERT INTO installation_repositories (installation_id, repository_id, enabled)
-                    VALUES (360, 3601, true)
-                    """);
-            jdbc.update("""
-                    INSERT INTO fix_worker_operators (installation_id, repository_id, database_role, operator_id)
-                    VALUES (360, 3601, 'issue36_operator', 123)
-                    """);
+            openRepairFixture(jdbc, scope);
             var first = lifecycle.create(pr, HEAD);
             lifecycle.create(other, HEAD);
             UUID oldObservation = UUID.randomUUID();
@@ -329,8 +314,9 @@ class DatabaseIntegrationTest {
             assertThrows(IllegalStateException.class,
                     () -> store.finish(admitted, approved.source(), Status.PROPOSED, "d".repeat(64)));
             first = observeWorkflow(lifecycle, first, UUID.randomUUID(), 55, Ci.FAILED);
-            assertEquals(Status.STALE, store.finish(admitted, approved, Status.PROPOSED, "d".repeat(64)));
-            assertNull(jdbc.queryForObject("SELECT patch_sha256 FROM fix_worker_attempts WHERE attempt_id = ?",
+            // The workflow still fails on the same head visit, so the newer observation keeps the proposal.
+            assertEquals(Status.PROPOSED, store.finish(admitted, approved, Status.PROPOSED, "d".repeat(64)));
+            assertEquals("d".repeat(64), jdbc.queryForObject("SELECT patch_sha256 FROM fix_worker_attempts WHERE attempt_id = ?",
                     String.class, admitted));
 
             // A green observation breaks comparison with the previous repair attempt.
@@ -368,16 +354,149 @@ class DatabaseIntegrationTest {
             assertEquals(Admission.REJECTED, store.reserve(UUID.randomUUID(), repeated));
             assertEquals(resumed, lifecycle.find(pr).orElseThrow());
         } finally {
-            jdbc.update("DELETE FROM fix_worker_attempts WHERE installation_id = 360");
-            jdbc.update("DELETE FROM fix_worker_operators WHERE installation_id = 360");
-            jdbc.update("DELETE FROM pr_domain_events WHERE installation_id = 360");
-            jdbc.update("DELETE FROM pr_review_transitions WHERE installation_id = 360");
-            jdbc.update("DELETE FROM pr_review_states WHERE installation_id = 360");
-            jdbc.update("DELETE FROM installation_repositories WHERE installation_id = 360");
-            jdbc.update("DELETE FROM installations WHERE installation_id = 360");
-            jdbc.execute("DROP OWNED BY issue36_operator");
-            jdbc.execute("DROP ROLE issue36_operator");
+            closeRepairFixture(jdbc, scope);
         }
+    }
+
+    @Test
+    void ciRepairComparesOnlyTriedRepairsAndChecksTheWorkflowAtRelease() throws Exception {
+        var jdbc = new JdbcTemplate(dataSource);
+        var scope = new RepositoryScope(361, 3611);
+        var operatorData = fixWorkerLogin("issue36_operator");
+        var store = new JdbcFixWorkerAttempts(new JdbcTemplate(operatorData), new DataSourceTransactionManager(operatorData));
+        var lifecycle = new ReviewLifecycle(new JdbcReviewStateStore(jdbc, new DataSourceTransactionManager(dataSource)),
+                new RepositoryAuthorization(Set.of(scope), new JdbcInstallationAuthorization(jdbc)));
+        String c = "c".repeat(40), d = "d".repeat(40), e = "e".repeat(40);
+        try {
+            openRepairFixture(jdbc, scope);
+
+            // An infrastructure failure tried no repair. A human resume starts a fresh comparison.
+            var pr = new PullRequestId(scope, 7);
+            var review = lifecycle.create(pr, HEAD);
+            review = attemptRepair(lifecycle, store, review, Admission.RESERVED, Status.WORKER_FAILED);
+            review = changeRepairHead(lifecycle, review, NEXT_HEAD);
+            review = attemptRepair(lifecycle, store, review, Admission.RESERVED, Status.TEST_FAILED);
+            review = changeRepairHead(lifecycle, review, c);
+            review = attemptRepair(lifecycle, store, review, Admission.CI_NO_PROGRESS, null);
+            review = lifecycle.apply(pr, new ReviewTransition(UUID.randomUUID(), review.version(), c,
+                    ReviewTransition.Action.RESUME, null, repairGates()));
+            review = changeRepairHead(lifecycle, review, d);
+            review = attemptRepair(lifecycle, store, review, Admission.RESERVED, Status.TEST_FAILED);
+            review = changeRepairHead(lifecycle, review, e);
+            attemptRepair(lifecycle, store, review, Admission.CI_NO_PROGRESS, null);
+
+            // The repaired workflow passed on the next head even though another required workflow failed.
+            review = lifecycle.create(new PullRequestId(scope, 8), HEAD);
+            review = attemptRepair(lifecycle, store, review, Admission.RESERVED, Status.TEST_FAILED);
+            review = changeRepairHead(lifecycle, review, NEXT_HEAD);
+            var repaired = new CiEvidence.Workflow(55);
+            var otherWorkflow = new CiEvidence.Workflow(56);
+            review = lifecycle.reconcileCi(review.version(), new CiEvidence(UUID.randomUUID(), review.pr(), NEXT_HEAD,
+                    Set.of(repaired, otherWorkflow), List.of(new CiEvidence.Run(repaired, NEXT_HEAD, Ci.PASSED),
+                            new CiEvidence.Run(otherWorkflow, NEXT_HEAD, Ci.FAILED)), true));
+            assertEquals(Ci.FAILED, review.ci());
+            review = changeRepairHead(lifecycle, review, c);
+            attemptRepair(lifecycle, store, review, Admission.RESERVED, Status.TEST_FAILED);
+
+            // A pass, or a new visit to the same SHA, makes a verified proposal stale.
+            for (boolean confirmed : List.of(false, true)) {
+                review = lifecycle.create(new PullRequestId(scope, confirmed ? 10 : 9), HEAD);
+                var observation = UUID.randomUUID();
+                review = observeWorkflow(lifecycle, review, observation, 55, Ci.FAILED);
+                var repair = ciRepair(review.pr(), HEAD, observation, 55);
+                var id = UUID.randomUUID();
+                assertEquals(Admission.RESERVED, store.reserve(id, repair));
+                if (confirmed) {
+                    review = lifecycle.apply(review.pr(), new ReviewTransition(UUID.randomUUID(), review.version(), HEAD,
+                            ReviewTransition.Action.CONFIRM_HEAD, null, repairGates()));
+                }
+                observeWorkflow(lifecycle, review, UUID.randomUUID(), 55, confirmed ? Ci.FAILED : Ci.PASSED);
+                assertEquals(Status.STALE, store.finish(id, repair, Status.PROPOSED, "d".repeat(64)));
+            }
+        } finally {
+            closeRepairFixture(jdbc, scope);
+        }
+    }
+
+    @Test
+    void ciRepairPauseDoesNotDeadlockWithAManualReservation() throws Exception {
+        var jdbc = new JdbcTemplate(dataSource);
+        var scope = new RepositoryScope(362, 3621);
+        var pr = new PullRequestId(scope, 7);
+        var operatorData = fixWorkerLogin("issue36_operator");
+        var store = new JdbcFixWorkerAttempts(new JdbcTemplate(operatorData), new DataSourceTransactionManager(operatorData));
+        var lifecycle = new ReviewLifecycle(new JdbcReviewStateStore(jdbc, new DataSourceTransactionManager(dataSource)),
+                new RepositoryAuthorization(Set.of(scope), new JdbcInstallationAuthorization(jdbc)));
+        try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
+            openRepairFixture(jdbc, scope);
+            jdbc.update("""
+                    INSERT INTO fix_worker_operators (installation_id, repository_id, database_role, operator_id)
+                    VALUES (362, 3621, current_user, 123)
+                    """);
+            var review = attemptRepair(lifecycle, store, lifecycle.create(pr, HEAD), Admission.RESERVED, Status.TEST_FAILED);
+            review = changeRepairHead(lifecycle, review, NEXT_HEAD);
+            var observation = UUID.randomUUID();
+            observeWorkflow(lifecycle, review, observation, 55, Ci.FAILED);
+
+            // The manual reservation already holds its state-row share lock when the CI repair decides to pause.
+            var ciRepair = new TransactionTemplate(new DataSourceTransactionManager(dataSource)).execute(tx -> {
+                jdbc.queryForList("SELECT 1 FROM pr_review_states WHERE installation_id = 362 FOR SHARE");
+                var pausing = workers.submit(() -> store.reserve(UUID.randomUUID(), ciRepair(pr, NEXT_HEAD, observation, 55)));
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+                while (!Boolean.TRUE.equals(jdbc.queryForObject(
+                        "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted)", Boolean.class))) {
+                    assertTrue(System.nanoTime() < deadline, "The CI repair did not wait for the state row");
+                    Thread.onSpinWait();
+                }
+                assertEquals(Boolean.TRUE, jdbc.queryForObject(
+                        "SELECT reserve_fix_worker_attempt(?, 362, 3621, 7, ?, 123, ?, ?)", Boolean.class,
+                        UUID.randomUUID(), NEXT_HEAD, "c".repeat(64), "sha256:" + "a".repeat(64)));
+                return pausing;
+            });
+            assertEquals(Admission.REJECTED, ciRepair.get(5, TimeUnit.SECONDS));
+        } finally {
+            closeRepairFixture(jdbc, scope);
+        }
+    }
+
+    private PullRequestReview attemptRepair(ReviewLifecycle lifecycle, JdbcFixWorkerAttempts store,
+            PullRequestReview review, Admission admission, Status outcome) {
+        var observation = UUID.randomUUID();
+        observeWorkflow(lifecycle, review, observation, 55, Ci.FAILED);
+        var repair = ciRepair(review.pr(), review.headSha(), observation, 55);
+        var id = UUID.randomUUID();
+        assertEquals(admission, store.reserve(id, repair));
+        if (admission == Admission.RESERVED) assertEquals(outcome, store.finish(id, repair, outcome, null));
+        return lifecycle.find(review.pr()).orElseThrow();
+    }
+
+    private void openRepairFixture(JdbcTemplate jdbc, RepositoryScope scope) {
+        jdbc.execute("CREATE ROLE issue36_operator LOGIN PASSWORD 'fix-worker-fixture-only'");
+        jdbc.execute("""
+                GRANT EXECUTE ON FUNCTION reserve_ci_repair(uuid, bigint, bigint, integer, text,
+                    bigint, text, text, uuid, bigint, text, text, text),
+                    finish_ci_repair(uuid, bigint, bigint, integer, text, bigint, text, text),
+                    finish_fix_worker_attempt(uuid, bigint, bigint, integer, text, bigint, text, text)
+                TO issue36_operator
+                """);
+        jdbc.update("INSERT INTO installations (installation_id, account_id) VALUES (?, 36)", scope.installationId());
+        jdbc.update("""
+                INSERT INTO installation_repositories (installation_id, repository_id, enabled)
+                VALUES (?, ?, true)
+                """, scope.installationId(), scope.repositoryId());
+        jdbc.update("""
+                INSERT INTO fix_worker_operators (installation_id, repository_id, database_role, operator_id)
+                VALUES (?, ?, 'issue36_operator', 123)
+                """, scope.installationId(), scope.repositoryId());
+    }
+
+    private void closeRepairFixture(JdbcTemplate jdbc, RepositoryScope scope) {
+        for (String table : List.of("fix_worker_attempts", "fix_worker_operators", "pr_domain_events",
+                "pr_review_transitions", "pr_review_states", "installation_repositories", "installations")) {
+            jdbc.update("DELETE FROM " + table + " WHERE installation_id = ?", scope.installationId());
+        }
+        jdbc.execute("DROP OWNED BY issue36_operator");
+        jdbc.execute("DROP ROLE issue36_operator");
     }
 
     private Repair ciRepair(PullRequestId pr, String head, UUID observation, long workflow) {

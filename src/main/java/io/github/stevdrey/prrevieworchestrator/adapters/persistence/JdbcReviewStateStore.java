@@ -9,6 +9,7 @@ import io.github.stevdrey.prrevieworchestrator.domain.ReviewTransition.Action;
 import io.github.stevdrey.prrevieworchestrator.domain.ReviewTransition.Ci;
 import io.github.stevdrey.prrevieworchestrator.ports.ReviewStateStore;
 import java.time.Duration;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Supplier;
@@ -112,19 +113,11 @@ public class JdbcReviewStateStore implements ReviewStateStore {
     PullRequestReview reconcileCiLocked(long expectedVersion, CiEvidence evidence) {
         var command = new ReviewTransition(evidence.id(), expectedVersion, evidence.headSha(),
                 Action.RECONCILE_CI, null, observationGates(evidence.status()));
-        var next = applyLocked(evidence.pr(), command, null);
-        if (next.ci() == Ci.FAILED) {
-            var workflowIds = evidence.failedWorkflows();
-            if (!workflowIds.isEmpty()) {
-                var pr = evidence.pr();
-                jdbc.update("""
-                        UPDATE pr_review_transitions SET failed_workflow_ids = ?
-                        WHERE (installation_id, repository_id, pr_number, transition_id) = (?, ?, ?, ?)
-                        """, workflowIds.toArray(Long[]::new), pr.scope().installationId(),
-                        pr.scope().repositoryId(), pr.number(), evidence.id());
-            }
-        }
-        return next;
+        return applyLocked(evidence.pr(), command, null, evidence);
+    }
+
+    private static Long[] journaled(List<Long> workflowIds) {
+        return workflowIds.isEmpty() ? null : workflowIds.toArray(Long[]::new);
     }
 
     PullRequestReview stopLocked(PullRequestReview current, Intervention intervention) {
@@ -182,6 +175,12 @@ public class JdbcReviewStateStore implements ReviewStateStore {
      * A supplied evidence guard must prove no pending findings; it replaces the default pending-findings query.
      */
     PullRequestReview applyLocked(PullRequestId pr, ReviewTransition command, Runnable evidenceGuard) {
+        return applyLocked(pr, command, evidenceGuard, null);
+    }
+
+    /** CI evidence accompanies only RECONCILE_CI. Its workflow results join the single journal insert. */
+    private PullRequestReview applyLocked(PullRequestId pr, ReviewTransition command, Runnable evidenceGuard,
+            CiEvidence evidence) {
         PullRequestReview current = load(pr, true).orElseThrow(() -> new ReviewConflict(NOT_FOUND));
         String resultingHead = command.action() == ReviewTransition.Action.UPDATE_HEAD
                 ? command.newHeadSha() : command.expectedHeadSha();
@@ -221,11 +220,14 @@ public class JdbcReviewStateStore implements ReviewStateStore {
                 pr.scope().installationId(), pr.scope().repositoryId(), pr.number());
         jdbc.update("""
                 INSERT INTO pr_review_transitions (installation_id, repository_id, pr_number, transition_id,
-                    expected_version, expected_head_sha, action, resulting_version, resulting_head_sha, resulting_state, ci_status)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    expected_version, expected_head_sha, action, resulting_version, resulting_head_sha, resulting_state, ci_status,
+                    failed_workflow_ids, passed_workflow_ids)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, pr.scope().installationId(), pr.scope().repositoryId(), pr.number(), command.id(),
                 command.expectedVersion(), command.expectedHeadSha(), command.action().name(),
-                next.version(), next.headSha(), next.state().name(), command.action() == Action.RECONCILE_CI ? next.ci().name() : null);
+                next.version(), next.headSha(), next.state().name(), command.action() == Action.RECONCILE_CI ? next.ci().name() : null,
+                evidence == null ? null : journaled(evidence.failedWorkflows()),
+                evidence == null ? null : journaled(evidence.passedWorkflows()));
         return next;
     }
 }
