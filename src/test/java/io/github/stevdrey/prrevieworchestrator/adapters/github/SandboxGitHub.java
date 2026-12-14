@@ -10,6 +10,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 import tools.jackson.databind.JsonNode;
@@ -20,13 +21,19 @@ final class SandboxGitHub implements AutoCloseable {
     static final String REPOSITORY = "sandbox/review-fixture";
     static final String BOT = "fixture-app[bot]";
     static final String USER_TOKEN = "fixture_user_token";
-    static final String APP_TOKEN = "fixture-installation-token";
+    static final String APP_TOKEN_PREFIX = "fixture-installation-token-";
     static final String PRIVATE_TEXT = "fixture-private-text";
     private static final String PR_PATH = "/repos/" + REPOSITORY + "/pulls/7";
     private static final String COMMENTS = "/repos/" + REPOSITORY + "/issues/7/comments";
     private static final Map<String, String> NOTICE_PERMISSIONS = Map.of("metadata", "read", "pull_requests", "write");
 
     record Comment(long id, String head, String body) {}
+    record Grant(String token, JsonNode requestedPermissions, JsonNode grantedPermissions) {
+        boolean canRead(String scope) {
+            return Set.of("read", "write").contains(grantedPermissions.path(scope).asString(""));
+        }
+    }
+    record TokenUse(String token, String route, boolean allowed) {}
     private record ReviewReads(JsonNode graph, JsonNode reviews, JsonNode inline) {}
 
     private final JsonMapper json = JsonMapper.builder().build();
@@ -39,6 +46,10 @@ final class SandboxGitHub implements AutoCloseable {
     private volatile Map<String, String> trees = Map.of();
     private volatile List<Map<String, Object>> workflowRuns = List.of();
     private final AtomicInteger actionReads = new AtomicInteger();
+    private final List<Grant> grants = new CopyOnWriteArrayList<>();
+    private final List<TokenUse> tokenUses = new CopyOnWriteArrayList<>();
+    private final List<String> revokedTokens = new CopyOnWriteArrayList<>();
+    private volatile boolean grantActionsWrite;
     private final AtomicInteger pullReadFailures = new AtomicInteger();
     private final AtomicInteger reviewReads = new AtomicInteger();
     private volatile ReviewReads evidence;
@@ -85,6 +96,14 @@ final class SandboxGitHub implements AutoCloseable {
 
     int actionReads() { return actionReads.get(); }
 
+    List<Grant> grants() { return List.copyOf(grants); }
+
+    List<TokenUse> tokenUses() { return List.copyOf(tokenUses); }
+
+    List<String> revokedTokens() { return List.copyOf(revokedTokens); }
+
+    void grantActionsWrite() { grantActionsWrite = true; }
+
     void failNextPullReads(int count) {
         pullReadFailures.set(count);
     }
@@ -95,13 +114,34 @@ final class SandboxGitHub implements AutoCloseable {
 
     int reviewReads() { return reviewReads.get(); }
 
+    private boolean permitted(Grant grant, String route) {
+        if (revokedTokens.contains(grant.token())) return false;
+        return switch (route) {
+            case "GET " + PR_PATH, "GET " + PR_PATH + "/reviews", "GET " + PR_PATH + "/comments",
+                    "POST /graphql" -> grant.canRead("pull_requests");
+            case "GET /repos/" + REPOSITORY + "/actions/runs" -> grant.canRead("actions");
+            case "POST " + COMMENTS -> "write".equals(grant.grantedPermissions().path("pull_requests").asString(""));
+            case "DELETE /installation/token" -> true;
+            default -> route.startsWith("GET /repos/" + REPOSITORY + "/git/commits/") && grant.canRead("contents");
+        };
+    }
+
     private void respond(HttpExchange exchange) throws IOException {
         try (exchange) {
             String path = exchange.getRequestURI().getPath();
             String token = exchange.getRequestHeaders().getFirst("Authorization");
             boolean user = ("Bearer " + USER_TOKEN).equals(token);
-            boolean app = ("Bearer " + APP_TOKEN).equals(token);
+            var grant = grants.stream().filter(g -> ("Bearer " + g.token()).equals(token)).findFirst().orElse(null);
+            boolean app = grant != null;
             String route = exchange.getRequestMethod() + " " + path;
+            if (app) {
+                boolean allowed = permitted(grant, route);
+                tokenUses.add(new TokenUse(grant.token(), route, allowed));
+                if (!allowed) {
+                    exchange.sendResponseHeaders(403, -1);
+                    return;
+                }
+            }
             var review = evidence;
             if (route.equals("GET /user") && user) {
                 send(exchange, 200, Map.of("id", 42, "type", "User"));
@@ -165,10 +205,15 @@ final class SandboxGitHub implements AutoCloseable {
                     reject(exchange, route);
                     return;
                 }
-                send(exchange, 201, Map.of("token", APP_TOKEN, "expires_at", tokenExpiry.toString(),
+                var granted = grantActionsWrite && permissions.has("actions")
+                        ? json.valueToTree(Map.of("metadata", "read", "actions", "write")) : permissions;
+                var issued = new Grant(APP_TOKEN_PREFIX + UUID.randomUUID(), permissions, granted);
+                grants.add(issued);
+                send(exchange, 201, Map.of("token", issued.token(), "expires_at", tokenExpiry.toString(),
                         "repositories", List.of(Map.of("id", 1001, "full_name", REPOSITORY)),
-                        "permissions", permissions));
+                        "permissions", granted));
             } else if (route.equals("DELETE /installation/token") && app) {
+                revokedTokens.add(grant.token());
                 exchange.sendResponseHeaders(204, -1);
             } else {
                 reject(exchange, route);

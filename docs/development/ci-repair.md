@@ -64,6 +64,8 @@ Install [the verifier](../../ops/ci-repair/verify_ci_fix.py) in the verifier ima
 
 The verifier accepts regular files and directories in a bounded uncompressed tar. The patch format supports UTF-8 Git diffs for existing nonexecutable files with normal newline-terminated hunks. Binary diffs, file additions, removals, renames, permission changes and paths outside the approved list are rejected. For an eligible working-tree edit, `git diff --no-ext-diff --no-textconv -- path/to/file` emits the expected format for the proposer.
 
+The verifier starts the recipe with only `PATH=/usr/local/bin:/usr/bin:/bin`, `HOME=/workspace` and `TMPDIR=/tmp`. Rebuild the verifier image, qualify the recipe with this environment and pin the new image ID before rollout. Keep credentials out of the image, source and workspace. Environment filtering cannot protect secrets embedded in those inputs.
+
 ## Results and recovery
 
 - `PROPOSED` means the baseline reproduced and the candidate passed under the same approved recipe. The command writes a mode 0600 patch to a new path. PostgreSQL stores the original archive digest, patch digest, image IDs, workflow and observation, diagnostic fingerprint and approved path-list digest. Record the trusted configuration with the run to reproduce it.
@@ -75,6 +77,20 @@ The verifier accepts regular files and directories in a bounded uncompressed tar
 
 Disable `ci-repair.enabled` or remove the worker permit to stop launches. Retain V36 and the audit rows during rollback. Production images, live GitHub operation with this command, Codex, Claude Code and hosted provider integrations require separate qualification. The supported execution path is local and offline.
 
+## Human handoff
+
+The local command returns the outcome to the initiating operator. For [issue #37](https://github.com/stevdrey/pr-review-orchestrator/issues/37), an audit administrator can run [ci-repair-handoff.sql](ci-repair-handoff.sql) to trace each admitted repair to its operator, PR, head, observation and result. Keep the operator on function-only grants. The query reads existing records and includes historical outcomes. Match the attempt ID and check current PR state before acting.
+
+| Human action | Next step |
+| --- | --- |
+| `CHECK_WORKER` | Confirm the worker is running. Investigate lost launchers under the recovery procedure. |
+| `VERIFY_CLEANUP` | Keep the global slot held until an administrator verifies removal and [recovers the attempt](fix-worker.md#budgets-kill-switch-and-recovery). |
+| `REVIEW_PAUSE` | Follow `pause_id` to the no-progress transition. Compare the failed repairs and require a human decision before resuming. |
+| `INVESTIGATE` | Inspect the reason, current CI, authority and approved scope. No patch is available for release. A recovered slot still leaves its SHA spent. |
+| `REVIEW_PATCH` | Verify the artifact digest, current head, scope and test evidence independently. The result is recorded before the file is written, so the artifact may be absent if the permit was removed or the write failed. In that case there is nothing to apply and the SHA stays spent. A new head needs a new approval. Applying, pushing and merging require separate authorization. |
+
+Pre-admission denials create no worker attempt. This handoff uses the local command and the audit history. It sends no GitHub message and records no human acknowledgment. See the [abuse-case evidence](../architecture/testing-strategy.md#auto-fix-abuse-cases-and-loop-termination).
+
 ## Rootless runtime qualification
 
 Run on a [qualified worker host](fix-worker.md#provisioning) with Java 27, rootless Podman and a disposable Docker PostgreSQL service for Testcontainers. Preload an approved local fixture base with `/usr/bin/python3` (3.12+), `/usr/bin/git`, a POSIX shell and standard utilities. Set `FIXTURE_BASE` to its local image ID or reference. Stage only the synthetic files and the shipped verifier as image build context.
@@ -82,7 +98,8 @@ Run on a [qualified worker host](fix-worker.md#provisioning) with Java 27, rootl
 ```sh
 fixture_context=$(mktemp -d)
 cp src/test/resources/ci-repair/Containerfile src/test/resources/ci-repair/propose.py \
-  src/test/resources/ci-repair/reproduce-ci ops/ci-repair/verify_ci_fix.py "$fixture_context/"
+  src/test/resources/ci-repair/reproduce-ci src/test/resources/ci-repair/verify-environment \
+  ops/ci-repair/verify_ci_fix.py "$fixture_context/"
 proposer=$(podman build --network=none --pull=never --build-arg "FIXTURE_BASE=$FIXTURE_BASE" \
   --target proposer -q "$fixture_context")
 verifier=$(podman build --network=none --pull=never --build-arg "FIXTURE_BASE=$FIXTURE_BASE" \
@@ -101,4 +118,4 @@ Record the commit SHA, kernel, Podman version, image IDs and per-case times. The
 
 - On [`a710697`](https://github.com/stevdrey/pr-review-orchestrator/commit/a710697c3fa8bee7ddfe6612d9553f3e4e30c852), `./gradlew --offline --init-script <three-fork-init.gradle> clean build` passed 873 of 876 Java tests and skipped the three opt-in Podman host tests. `./gradlew --offline test --tests '*ProposeCiFixTest' --tests '*DatabaseIntegrationTest' --tests '*CiEvidenceTest'` passed all 44 focused tests. `python3 -B -m unittest discover -s ops/ci-repair` passed its three verifier tests.
 - For [`6634811`](https://github.com/stevdrey/pr-review-orchestrator/commit/6634811a5ab2057fa9bcc7a073518cc503741389), the author reported 878 of 881 tests passing with three opt-in skips from `./gradlew --offline clean build`, plus three passing Python verifier tests. The [Java CI run](https://github.com/stevdrey/pr-review-orchestrator/actions/runs/49048061674/job/150870178449) passed Gradle and the Python checks on its merge candidate.
-- Rootless Podman could not initialize its user namespace on the local host. End-to-end rootless qualification remains pending.
+- The [issue #36 host run](https://github.com/stevdrey/pr-review-orchestrator/pull/91#discussion_r4901644077) used rootless Podman 6.2.1 on Fedora 45. Rebuild both fixtures for each qualification. The [issue #37 review](https://github.com/stevdrey/pr-review-orchestrator/pull/92#discussion_r4909112641) tracks the new credential and diagnostic controls.

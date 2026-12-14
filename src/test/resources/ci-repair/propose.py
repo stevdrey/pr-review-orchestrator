@@ -2,12 +2,15 @@
 """Proposer for the packaged-command canary. Accepts only its synthetic fixture."""
 
 import io
+import os
 import struct
 import sys
 import tarfile
 
 
 def main():
+    if any(key in os.environ for key in ("DB_PASSWORD", "GITHUB_TOKEN", "OPENAI_API_KEY")):
+        return 2
     if sys.argv[1:] != ["PROPOSE"]:
         return 2
     size, = struct.unpack(">I", sys.stdin.buffer.read(4))

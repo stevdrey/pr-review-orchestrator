@@ -48,6 +48,8 @@ Issue #35 adds an [opt-in isolated fix worker](development/fix-worker.md) for on
 
 Issue #36 adds [tested CI repair proposals](development/ci-repair.md) for an operator-approved workflow failure at the current head. Repeated failure fingerprints pause the PR. Verified proposals are available for human review.
 
+Issue #37 adds [auto-fix abuse and concurrency tests](architecture/testing-strategy.md#auto-fix-abuse-cases-and-loop-termination), restricts the verifier recipe environment and provides a [human handoff report](development/ci-repair.md#human-handoff) for local CI repair attempts.
+
 | Phase | Priority | Outcome | Exit condition |
 | --- | --- | --- | --- |
 | [EPIC 1](https://github.com/stevdrey/pr-review-orchestrator/issues/1) — Foundations & GitHub App | P0 | Java 27 / Spring Boot skeleton, Postgres/Flyway, verified GitHub webhooks, durable event inbox | Replay and unauthorized events do not cause duplicate/unauthorized actions |

@@ -3,5 +3,6 @@ FROM ${FIXTURE_BASE} AS proposer
 COPY --chmod=0755 propose.py /usr/local/bin/fix-worker
 
 FROM ${FIXTURE_BASE} AS verifier
-COPY --chmod=0755 verify_ci_fix.py /usr/local/bin/fix-worker
+COPY --chmod=0755 verify-environment /usr/local/bin/fix-worker
+COPY --chmod=0755 verify_ci_fix.py /usr/local/bin/verify_ci_fix.py
 COPY --chmod=0755 reproduce-ci /usr/local/bin/reproduce-ci

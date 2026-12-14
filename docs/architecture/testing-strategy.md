@@ -67,6 +67,39 @@ Use an operator-approved disposable GitHub repository and PR with synthetic sour
 
 Once those prerequisites are available, record the sandbox PR URL, delivery IDs and correlation IDs, original and fixed commit SHAs, review request and completion IDs with the provider-confirmed SHAs, finding and disposition IDs, required-check run URLs, and the final author comment URL. Replay a delivery and a request at the same head and compare effect counts. Demonstrate CI, budget, iteration and no-progress stops within the sandbox's approved cap. Verify that the PR is still open and that no orchestrator approval or merge appears in the timeline. Keep credentials and raw payloads out of the evidence record.
 
+## Auto-fix abuse cases and loop termination
+
+[Issue #37](https://github.com/stevdrey/pr-review-orchestrator/issues/37) exercises the local [CI repair command](../development/ci-repair.md), the GitHub read boundary and the independent limits for automated reviews and metered calls. Start with Java 27, Docker, Git, Python 3.12+ and a populated Gradle cache.
+
+```sh
+./gradlew --offline test --tests '*AutoFixAbuseIntegrationTest' \
+  --tests '*FeedbackLoopSandboxIntegrationTest.ciRepair*' \
+  --tests '*ProviderBudgetIntegrationTest' --tests '*ReviewRequestIntegrationTest' \
+  --tests '*ProposeCiFixTest' --tests '*PodmanFixWorkerProtocolTest'
+python3 -B -m unittest discover -s ops/ci-repair
+```
+
+Verification history for [PR #92](https://github.com/stevdrey/pr-review-orchestrator/pull/92) is scoped to the revision tested.
+
+| Revision | Evidence |
+| --- | --- |
+| `8301ea6f2f37e3ab366305e3a24b0bfd7f2dc593` | Initial branch run on the issue #36 base. All 79 focused Java tests and four verifier tests passed. |
+| `6a3be0edddaa2855b38c0a397f232655cd43d8a9` | After the revocation and lock-contention changes, both affected classes passed all 42 tests. The three-fork offline clean build passed 893 tests, with four opt-in Podman skips. HikariCP reported connection and shutdown warnings during JVM teardown. |
+| `d9e0423413f31aaa6d804300ce4c744d7830def8` | The follow-up reported ten focused Java tests and four Python verifier tests passing. [CI passed](https://github.com/stevdrey/pr-review-orchestrator/actions/runs/49226554150/job/151440241344) on merge candidate `1e9a23123c521f1381ebb5ce06d3fb79551930f2`. |
+
+The three `PodmanFixWorkerTest` cases and `packagedCiRepairRunsTwoImagesAndSettlesItsSlot` require explicit opt-in. Record [rootless qualification](../development/ci-repair.md#rootless-runtime-qualification) separately with the source SHA and both rebuilt image IDs on the [review thread](https://github.com/stevdrey/pr-review-orchestrator/pull/92#discussion_r4909112641). For the Spring integration tests, close each cached application context after its class so that Hikari pools shut down before the class-scoped PostgreSQL container stops.
+
+| Boundary | Evidence |
+| --- | --- |
+| Signed CI event and GitHub reads | A replayed delivery and hostile workflow metadata produced one failed CI observation. The loopback server saw two workflow reads, no log download and no comments. The sandbox checks effective grants per route, records each token use and rejects swapped scopes, read-only writes and revoked tokens. An Actions write grant caused zero workflow reads. In both scenarios the server recorded exactly one revocation for each distinct PR and Actions token. |
+| Logs and credentials | The recipe checks the expected PATH, HOME and TMPDIR and rejects three synthetic credentials and an unrelated canary. It wrote a forged pass marker and a fake bearer token to its diagnostic streams and exited 1. Only `CI_FAILED` reached stdout. Stderr was empty. |
+| Proposed actions | A valid hunk containing instructions reached human review as unchanged patch bytes without dispatching commands, reviews or provider calls. Four instructions appended to a valid diff stopped at `OUT_OF_SCOPE` before patched verification. Revoking the database operator during verification produced `STALE`. No patch, patch digest, review request, command or metered attempt was released in those cases. |
+| Worker concurrency and handoff | A blocked verifier excluded both a replay and another PR. Uncertain cleanup retained the database slot. After a failed candidate, PostgreSQL showed two sessions waiting on the same PR advisory lock at the next SHA. Releasing the lock produced one pause and one rejection. The [audit report](../development/ci-repair-handoff.sql) linked the attempt to one pause event. Another head change left the PR paused. After human RESUME the historical attempt and pause remained linked while the current state stayed unpaused. |
+| Automatic review limits | Two distinct requests competed for the sixth lifetime reservation. Exactly six reservations persisted and the PR entered `ITERATION_LIMIT`. In a separate sandbox race, two installations requested four units each against a shared six-unit cap. One reservation persisted. |
+| Provider budgets | Four races of ten workers tested token and USD limits independently for one PR across installations and globally across PRs. Two distinct 35-unit reservations remain outstanding with zero reports until eight denials persist. Charges equal 70 tokens or 70 USD millionths both before and after settlement. |
+
+The repair tests run the application and PostgreSQL with a restricted operator login and simulated container stages. Separate protocol tests run the shipped Python verifier on synthetic files. The worker requires operator approval for each new head and has one active slot per database. There is no autonomous repair scheduler or cumulative global repair count. Provider budget races use synthetic reports. The offline worker makes no paid calls. Live GitHub token invalidation, billing attribution, hosted Codex or Claude execution, and production images remain outside this evidence.
+
 ## Delivery controls
 
 CI validates Compose configuration and runs the Gradle build with PostgreSQL integration tests on Java 27. Dependency and security scans and the remaining contract, unit and integration cases above remain planned. Document exact checks and results; avoid false claims of current coverage.

@@ -57,6 +57,7 @@ import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.dao.DataAccessException;
+import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -72,6 +73,7 @@ import org.testcontainers.utility.MountableFile;
 import tools.jackson.databind.json.JsonMapper;
 
 @Testcontainers
+@DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 class DatabaseIntegrationTest {
     private static final String HEAD = "a".repeat(40);
@@ -563,6 +565,8 @@ class DatabaseIntegrationTest {
                 environment.put("DB_URL", POSTGRES.getJdbcUrl());
                 environment.put("DB_USER", "issue36_operator");
                 environment.put("DB_PASSWORD", "fix-worker-fixture-only");
+                environment.put("GITHUB_TOKEN", "synthetic-github-canary");
+                environment.put("OPENAI_API_KEY", "synthetic-provider-canary");
                 environment.put("SPRING_APPLICATION_JSON", ciCanaryConfiguration(pr, permit, proposer, verifier,
                         scenario.getKey()));
                 long started = System.nanoTime();
