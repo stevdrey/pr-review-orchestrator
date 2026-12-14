@@ -1,0 +1,5 @@
+#!/bin/sh
+# Check the container environment before the verifier filters it for the recipe.
+set -eu
+test -z "${DB_PASSWORD+x}${GITHUB_TOKEN+x}${OPENAI_API_KEY+x}" || exit 2
+exec /usr/local/bin/verify_ci_fix.py "$@"

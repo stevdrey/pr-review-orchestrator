@@ -25,6 +25,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -128,6 +129,20 @@ class AutoFixAbuseIntegrationTest {
     }
 
     @Test
+    void verifiedCandidateIsHandedOffForPatchReview() throws Exception {
+        var repair = failure(PR);
+        var result = execute(repair, (id, stage, image, source, task, enabled) -> switch (stage) {
+            case BASELINE -> new Result(CI_REPRODUCED);
+            case PROPOSE -> new Result(PROPOSED, PATCH.getBytes(US_ASCII));
+            case PATCHED -> new Result(CI_VERIFIED);
+        });
+        assertEquals(PROPOSED, result.status());
+        var row = handoff(repair, PROPOSED.name(), "REVIEW_PATCH");
+        assertNotNull(row.get("finished_at"));
+        assertEquals(ProposeFix.sha256(result.patch()), row.get("patch_sha256"));
+    }
+
+    @Test
     void revokedOperatorCannotReleaseEvenAVerifiedCandidate() throws Exception {
         var repair = failure(PR);
         var result = execute(repair, (id, stage, image, source, task, enabled) -> switch (stage) {
@@ -164,6 +179,9 @@ class AutoFixAbuseIntegrationTest {
             }));
             try {
                 assertTrue(entered.await(10, SECONDS));
+                var running = handoff(repair, "RUNNING", "CHECK_WORKER");
+                assertNull(running.get("finished_at"));
+                assertNull(running.get("patch_sha256"));
                 var replay = threads.submit(() -> execute(repair, FORBIDDEN));
                 var competitor = threads.submit(() -> execute(competing, FORBIDDEN));
                 assertEquals(new Result(REJECTED), replay.get(10, SECONDS));
@@ -211,7 +229,7 @@ class AutoFixAbuseIntegrationTest {
                 return List.of(first, second);
             });
             assertEquals(Set.of(new Result(CI_NO_PROGRESS), new Result(REJECTED)),
-                    Set.of(attempts.getFirst().get(10, SECONDS), attempts.getLast().get(10, SECONDS)));
+                    new HashSet<>(List.of(attempts.getFirst().get(10, SECONDS), attempts.getLast().get(10, SECONDS))));
         }
         var handoff = assertHandoff(repeated, CI_NO_PROGRESS, "REVIEW_PAUSE");
         assertEquals(handoff.get("attempt_id"), handoff.get("pause_id"));
@@ -224,6 +242,13 @@ class AutoFixAbuseIntegrationTest {
     }
 
     private Map<String, Object> assertHandoff(Repair repair, Status status, String action) throws IOException {
+        var row = handoff(repair, status.name(), action);
+        assertNotNull(row.get("finished_at"));
+        assertNull(row.get("patch_sha256"));
+        return row;
+    }
+
+    private Map<String, Object> handoff(Repair repair, String status, String action) throws IOException {
         var query = Files.readString(Path.of("docs/development/ci-repair-handoff.sql"));
         var rows = jdbc.queryForList(query).stream()
                 .filter(row -> repair.observation().equals(row.get("repair_observation_id"))).toList();
@@ -234,12 +259,15 @@ class AutoFixAbuseIntegrationTest {
         assertEquals(SCOPE.installationId(), row.get("installation_id"));
         assertEquals(SCOPE.repositoryId(), row.get("repository_id"));
         assertEquals(repair.workflowId(), row.get("repair_workflow_id"));
+        assertEquals(repair.fingerprint(), row.get("repair_fingerprint"));
+        assertEquals(repair.scopeHash(), row.get("repair_scope_sha256"));
+        assertEquals(repair.source().archiveSha256(), row.get("archive_sha256"));
+        assertEquals(repair.source().imageId(), row.get("image_id"));
+        assertEquals(repair.verifierImage(), row.get("repair_verifier_image_id"));
         assertEquals("repair_operator", row.get("operator_role"));
         assertEquals(123L, row.get("operator_id"));
-        assertEquals(status.name(), row.get("status"));
+        assertEquals(status, row.get("status"));
         assertEquals(action, row.get("human_action"));
-        assertNotNull(row.get("finished_at"));
-        assertNull(row.get("patch_sha256"));
         return row;
     }
 

@@ -3,7 +3,6 @@ set -eu
 trap 'exit 2' EXIT
 
 test "$(id -u)" -eq 65532
-test -z "${FIX_WORKER_HOST_CANARY+x}${DB_PASSWORD+x}"
 test ! -e /run/docker.sock
 test ! -e /run/podman/podman.sock
 test "$(ls /sys/class/net)" = lo

@@ -1,6 +1,7 @@
 -- Run as the audit administrator. The result is a history, including resolved holds.
 SELECT a.installation_id, a.repository_id, a.pr_number, a.head_sha, a.attempt_id,
        a.operator_id, a.operator_role, a.repair_observation_id, a.repair_workflow_id,
+       a.repair_fingerprint, a.repair_scope_sha256, a.archive_sha256, a.image_id, a.repair_verifier_image_id,
        a.status, a.started_at, a.finished_at, a.patch_sha256,
        CASE a.status
            WHEN 'RUNNING' THEN 'CHECK_WORKER'

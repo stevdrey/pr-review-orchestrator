@@ -87,7 +87,7 @@ The local command returns the outcome to the initiating operator. For [issue #37
 | `VERIFY_CLEANUP` | Keep the global slot held until an administrator verifies removal and [recovers the attempt](fix-worker.md#budgets-kill-switch-and-recovery). |
 | `REVIEW_PAUSE` | Follow `pause_id` to the no-progress transition. Compare the failed repairs and require a human decision before resuming. |
 | `INVESTIGATE` | Inspect the reason, current CI, authority and approved scope. No patch is available for release. A recovered slot still leaves its SHA spent. |
-| `REVIEW_PATCH` | Verify the artifact digest, current head, scope and test evidence independently. Applying, pushing and merging require separate authorization. |
+| `REVIEW_PATCH` | Verify the artifact digest, current head, scope and test evidence independently. The result is recorded before the file is written, so the artifact may be absent if the permit was removed or the write failed. In that case there is nothing to apply and the SHA stays spent. A new head needs a new approval. Applying, pushing and merging require separate authorization. |
 
 Pre-admission denials create no worker attempt. This handoff uses the local command and the audit history. It sends no GitHub message and records no human acknowledgment. See the [abuse-case evidence](../architecture/testing-strategy.md#auto-fix-abuse-cases-and-loop-termination).
 
@@ -98,7 +98,8 @@ Run on a [qualified worker host](fix-worker.md#provisioning) with Java 27, rootl
 ```sh
 fixture_context=$(mktemp -d)
 cp src/test/resources/ci-repair/Containerfile src/test/resources/ci-repair/propose.py \
-  src/test/resources/ci-repair/reproduce-ci ops/ci-repair/verify_ci_fix.py "$fixture_context/"
+  src/test/resources/ci-repair/reproduce-ci src/test/resources/ci-repair/verify-environment \
+  ops/ci-repair/verify_ci_fix.py "$fixture_context/"
 proposer=$(podman build --network=none --pull=never --build-arg "FIXTURE_BASE=$FIXTURE_BASE" \
   --target proposer -q "$fixture_context")
 verifier=$(podman build --network=none --pull=never --build-arg "FIXTURE_BASE=$FIXTURE_BASE" \
