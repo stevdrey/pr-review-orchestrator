@@ -1,5 +1,7 @@
 # Security policy
 
+**Status:** no supported releases or known deployed service currently exist.
+
 **Runtime requirement:** Use a [patched Java 27 runtime](docs/security/java-runtime.md) for development, CI and service or operator launches. The minimum supported build for CVE-2026-114938 is `27.0.1.1+4`.
 
 ## Report a vulnerability

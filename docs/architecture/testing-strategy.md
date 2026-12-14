@@ -41,7 +41,7 @@ PostgreSQL migrations, inbox/outbox transactions, token rotation, GitHub API rat
 | Policy stops and uncertain receipt | A denied test budget creates zero reservations and zero comments. Repeating comparable findings pauses the PR and prevents another request. A separate scenario reaches the configured iteration limit while budget remains available. A comment accepted by the fixture with an ambiguous response keeps a durable send permit and is never posted again on replay. |
 | Allowed effects and data | The HTTP fixture accepts only PR preflight reads, scoped authentication, token revocation and PR conversation comments. An approval, merge or other unexpected route fails the test. The two Codex triggers contain the fixed command and the author notice excludes test credentials and raw review/PR text. |
 
-Run from a checkout with Git, Java 27, Docker and a populated Gradle cache.
+Run from a checkout with Git, a [verified Java 27 JDK](../security/java-runtime.md), Docker and a populated Gradle cache.
 
 ```sh
 ./gradlew --offline test --tests '*.FeedbackLoopSandboxIntegrationTest'
