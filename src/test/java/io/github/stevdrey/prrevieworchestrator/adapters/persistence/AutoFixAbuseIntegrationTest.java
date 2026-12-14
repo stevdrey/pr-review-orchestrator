@@ -4,6 +4,7 @@ import static io.github.stevdrey.prrevieworchestrator.application.ProposeCiFix.S
 import static io.github.stevdrey.prrevieworchestrator.application.ProposeFix.Status.*;
 import static java.nio.charset.StandardCharsets.US_ASCII;
 import static java.util.concurrent.TimeUnit.SECONDS;
+import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.github.stevdrey.prrevieworchestrator.application.ProposeCiFix;
@@ -41,6 +42,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.postgresql.PostgreSQLContainer;
@@ -194,10 +196,22 @@ class AutoFixAbuseIntegrationTest {
         push("b".repeat(40));
         var repeated = failure(PR);
         try (var threads = Executors.newVirtualThreadPerTaskExecutor()) {
-            var first = threads.submit(() -> execute(repeated, FORBIDDEN));
-            var second = threads.submit(() -> execute(repeated, FORBIDDEN));
+            var blocker = new TransactionTemplate(new DataSourceTransactionManager(jdbc.getDataSource()));
+            var attempts = blocker.execute(tx -> {
+                PostgresLocks.lockPr(jdbc, PR);
+                var first = threads.submit(() -> execute(repeated, FORBIDDEN));
+                var second = threads.submit(() -> execute(repeated, FORBIDDEN));
+                // Poll from the lock-owning transaction so pg_backend_pid() identifies this blocker.
+                await("both repair reservations waiting for the PR lock").pollInSameThread().atMost(3, SECONDS)
+                        .until(() -> jdbc.queryForObject("""
+                                SELECT count(DISTINCT pid) = 2 FROM pg_locks
+                                WHERE locktype = 'advisory' AND NOT granted
+                                    AND pg_backend_pid() = ANY(pg_blocking_pids(pid))
+                                """, Boolean.class));
+                return List.of(first, second);
+            });
             assertEquals(Set.of(new Result(CI_NO_PROGRESS), new Result(REJECTED)),
-                    Set.of(first.get(10, SECONDS), second.get(10, SECONDS)));
+                    Set.of(attempts.getFirst().get(10, SECONDS), attempts.getLast().get(10, SECONDS)));
         }
         var handoff = assertHandoff(repeated, CI_NO_PROGRESS, "REVIEW_PAUSE");
         assertEquals(handoff.get("attempt_id"), handoff.get("pause_id"));

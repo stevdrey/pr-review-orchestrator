@@ -254,7 +254,7 @@ class FeedbackLoopSandboxIntegrationTest {
                 WHERE e.delivery_id = ? AND t.resulting_head_sha = ?
                     AND t.failed_workflow_ids = ARRAY[21]::bigint[] AND t.passed_workflow_ids = ARRAY[22]::bigint[]
                 """, String.class, delivery.toString(), repository.openedSha);
-        assertThat(journal).doesNotContain("synthetic-canary", "@codex", "CI_PASSED", SandboxGitHub.APP_TOKEN);
+        assertThat(journal).doesNotContain("synthetic-canary", "@codex", "CI_PASSED", SandboxGitHub.APP_TOKEN_PREFIX);
         assertEquals(2, github.actionReads());
         assertCiReadOnly();
     }
@@ -273,10 +273,13 @@ class FeedbackLoopSandboxIntegrationTest {
 
     private void assertCiReadOnly() {
         var json = JsonMapper.shared();
-        assertThat(github.requestedPermissions()).containsExactly(
+        var grants = github.grants();
+        assertThat(grants).extracting(SandboxGitHub.Grant::requestedPermissions).containsExactly(
                 json.valueToTree(Map.of("metadata", "read", "pull_requests", "read")),
                 json.valueToTree(Map.of("metadata", "read", "actions", "read")));
-        assertEquals(2, github.revocations());
+        var issued = grants.stream().map(SandboxGitHub.Grant::token).toList();
+        assertThat(issued).doesNotHaveDuplicates();
+        assertThat(github.revokedTokens()).containsExactlyInAnyOrderElementsOf(issued);
         assertThat(github.comments()).isEmpty();
         for (String table : List.of("outbox_commands", "review_requests", "fix_worker_attempts", "provider_usage_attempts")) {
             assertEquals(0, count(table), table);
@@ -1541,7 +1544,8 @@ class FeedbackLoopSandboxIntegrationTest {
         var notice = github.comments().getLast();
         assertThat(notice.body()).contains("@fixture-author **Ready for human review**", repository.fixedSha, "CI at dispatch: PASSED",
                 "Codex", "Approval and any merge decision require human action")
-                .doesNotContain(repository.openedSha, SandboxGitHub.PRIVATE_TEXT, SECRET, SandboxGitHub.APP_TOKEN, SandboxGitHub.USER_TOKEN);
+                .doesNotContain(repository.openedSha, SandboxGitHub.PRIVATE_TEXT, SECRET,
+                        SandboxGitHub.APP_TOKEN_PREFIX, SandboxGitHub.USER_TOKEN);
         assertThat(jdbc.queryForList("SELECT comment_id FROM author_notifications WHERE status = 'SENT'", Long.class))
                 .containsExactly(notice.id());
         var comment = enqueue("issue_comment", "created", null, """

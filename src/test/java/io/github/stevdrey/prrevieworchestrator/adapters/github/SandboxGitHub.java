@@ -10,6 +10,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 import tools.jackson.databind.JsonNode;
@@ -20,13 +21,14 @@ final class SandboxGitHub implements AutoCloseable {
     static final String REPOSITORY = "sandbox/review-fixture";
     static final String BOT = "fixture-app[bot]";
     static final String USER_TOKEN = "fixture_user_token";
-    static final String APP_TOKEN = "fixture-installation-token";
+    static final String APP_TOKEN_PREFIX = "fixture-installation-token-";
     static final String PRIVATE_TEXT = "fixture-private-text";
     private static final String PR_PATH = "/repos/" + REPOSITORY + "/pulls/7";
     private static final String COMMENTS = "/repos/" + REPOSITORY + "/issues/7/comments";
     private static final Map<String, String> NOTICE_PERMISSIONS = Map.of("metadata", "read", "pull_requests", "write");
 
     record Comment(long id, String head, String body) {}
+    record Grant(String token, JsonNode requestedPermissions) {}
     private record ReviewReads(JsonNode graph, JsonNode reviews, JsonNode inline) {}
 
     private final JsonMapper json = JsonMapper.builder().build();
@@ -39,8 +41,8 @@ final class SandboxGitHub implements AutoCloseable {
     private volatile Map<String, String> trees = Map.of();
     private volatile List<Map<String, Object>> workflowRuns = List.of();
     private final AtomicInteger actionReads = new AtomicInteger();
-    private final AtomicInteger revocations = new AtomicInteger();
-    private final List<JsonNode> requestedPermissions = new CopyOnWriteArrayList<>();
+    private final List<Grant> grants = new CopyOnWriteArrayList<>();
+    private final List<String> revokedTokens = new CopyOnWriteArrayList<>();
     private volatile boolean grantActionsWrite;
     private final AtomicInteger pullReadFailures = new AtomicInteger();
     private final AtomicInteger reviewReads = new AtomicInteger();
@@ -88,9 +90,9 @@ final class SandboxGitHub implements AutoCloseable {
 
     int actionReads() { return actionReads.get(); }
 
-    int revocations() { return revocations.get(); }
+    List<Grant> grants() { return List.copyOf(grants); }
 
-    List<JsonNode> requestedPermissions() { return List.copyOf(requestedPermissions); }
+    List<String> revokedTokens() { return List.copyOf(revokedTokens); }
 
     void grantActionsWrite() { grantActionsWrite = true; }
 
@@ -109,7 +111,8 @@ final class SandboxGitHub implements AutoCloseable {
             String path = exchange.getRequestURI().getPath();
             String token = exchange.getRequestHeaders().getFirst("Authorization");
             boolean user = ("Bearer " + USER_TOKEN).equals(token);
-            boolean app = ("Bearer " + APP_TOKEN).equals(token);
+            var grant = grants.stream().filter(g -> ("Bearer " + g.token()).equals(token)).findFirst().orElse(null);
+            boolean app = grant != null && !revokedTokens.contains(grant.token());
             String route = exchange.getRequestMethod() + " " + path;
             var review = evidence;
             if (route.equals("GET /user") && user) {
@@ -174,14 +177,15 @@ final class SandboxGitHub implements AutoCloseable {
                     reject(exchange, route);
                     return;
                 }
-                requestedPermissions.add(permissions);
+                var issued = new Grant(APP_TOKEN_PREFIX + UUID.randomUUID(), permissions);
+                grants.add(issued);
                 var granted = grantActionsWrite && permissions.has("actions")
                         ? json.valueToTree(Map.of("metadata", "read", "actions", "write")) : permissions;
-                send(exchange, 201, Map.of("token", APP_TOKEN, "expires_at", tokenExpiry.toString(),
+                send(exchange, 201, Map.of("token", issued.token(), "expires_at", tokenExpiry.toString(),
                         "repositories", List.of(Map.of("id", 1001, "full_name", REPOSITORY)),
                         "permissions", granted));
             } else if (route.equals("DELETE /installation/token") && app) {
-                revocations.incrementAndGet();
+                revokedTokens.add(grant.token());
                 exchange.sendResponseHeaders(204, -1);
             } else {
                 reject(exchange, route);
