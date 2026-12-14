@@ -5,7 +5,7 @@
 ## Approve a repair
 
 1. Use an authorized GitHub read to confirm the open PR's exact head and the latest attempts for the configured required workflows. Reconcile the result through the [CI evidence path](ci-and-iteration-policy.md). The sandbox reconciler can do this for its configured PR. An operator with audit access can read the persisted observation below. Older observations need a fresh reconciliation after V36.
-2. Select a preapproved test profile for the specific failure. The profile names a stable diagnosis and a fixed verification recipe, such as the failure of a particular regression assertion. The operator supplies a diagnosis code from `TEST_FAILURE` or `BUILD_FAILURE`. Only the configured workflow ID, head SHA, diagnosis code, test profile and editable file names enter the task. The command accepts no CI log, stack trace or free-text instruction.
+2. Select a preapproved test profile specific enough to reproduce the intended failure, such as a particular regression assertion. The operator supplies a diagnosis code from `TEST_FAILURE` or `BUILD_FAILURE`. The fingerprint identifies the operator-approved failure category. It hashes the workflow ID, diagnosis code and profile name. Distinct failures assigned the same values will compare equal. Only those values, the head SHA and editable file names enter the task.
 3. Export the exact approved head to an uncompressed tar and record its digest as in the [worker guide](fix-worker.md#run-a-proposal). Preload the separately reviewed proposer and verifier images. Pin both image IDs, the workflow and the exact editable files in trusted configuration. Use an allowlist of up to 16 paths. Keep the reproduction recipe and test fixtures outside the editable scope.
 4. Run the command with the exact head, archive digest and CI observation UUID. Review the result using the current live PR head before applying the proposal through a separate authorized process.
 
@@ -20,6 +20,8 @@ ORDER BY resulting_version DESC LIMIT 1;
 ```
 
 Apply V36 using the regular migrator. Grant the dedicated fix worker operator role execution rights on the existing operator authorization function and the two repair functions. Admin and recovery remain separate.
+
+V36 changed during review before merging. Use a fresh disposable database if a local pilot applied an earlier V36 checksum. An upgrade from V35 uses the regular migration path.
 
 ```sql
 GRANT EXECUTE ON FUNCTION public.fix_worker_operator_allowed(bigint, bigint, bigint),
@@ -66,14 +68,37 @@ The verifier accepts regular files and directories in a bounded uncompressed tar
 
 - `PROPOSED` means the baseline reproduced and the candidate passed under the same approved recipe. The command writes a mode 0600 patch to a new path. PostgreSQL stores the original archive digest, patch digest, image IDs, workflow and observation, diagnostic fingerprint and approved path-list digest. Record the trusted configuration with the run to reproduce it.
 - `NOT_REPRODUCED`, `NO_PATCH`, `OUT_OF_SCOPE` and `TEST_FAILED` distinguish a passing baseline, empty proposal, unsupported edit and a patched copy that still reproduces the expected failure. A different test failure or harness error returns `WORKER_FAILED`. Timeouts, cleanup holds and stale evidence also withhold the patch.
-- A replay or already consumed SHA starts no container. Equal failure fingerprints at distinct SHAs produce `CI_NO_PROGRESS`. The comparison uses the latest earlier attempt that ended as `PROPOSED`, `STALE`, `TEST_FAILED` or `OUT_OF_SCOPE`. Other results are skipped because they produced no candidate. A pass of the workflow or of all required CI, or a human resume, resets the comparison. The PR is durably paused and its transition points to the repair audit row. An authorized resume clears the hold and retains the spent SHA.
-- Admission requires the exact latest observation. At release, a newer observation for the same head visit is accepted if it still shows the workflow failed. Any other result or a head update or confirmation returns `STALE`.
-- The existing one-job database limit and recovery role apply. The timeout is per container. Each approved job can start up to three containers consecutively. Follow [worker recovery](fix-worker.md#budgets-kill-switch-and-recovery) if cleanup cannot be established.
+- Each approved job consumes its SHA, including a job that returns `NO_PATCH`. An empty proposal stops before patched verification and does not enter failure history. A fresh SHA can receive a new operator-approved job after an empty proposal.
+- Equal failure fingerprints at distinct SHAs produce `CI_NO_PROGRESS`. Compare the latest earlier attempt **for that workflow** that ended as `PROPOSED`, `STALE`, `TEST_FAILED` or `OUT_OF_SCOPE`. A pass of that workflow or of all required CI, or a human resume, resets the comparison. The PR is durably paused and its transition points to the repair audit row. An authorized resume clears the hold and retains the spent SHA.
+- Admission requires the exact latest observation. At release, a newer observation can preserve approval if the workflow continues to fail during the same head visit. Any intervening pass of the approved workflow or of all required CI ends that approval, even if the approved workflow subsequently fails again. A pass of another workflow alone leaves it eligible. A head update or confirmation also returns `STALE`.
+- The single database slot covers all three stages. Each container has its own execution timeout, for a combined allowance of 180 seconds by default or 360 seconds at maximum configuration. Probe, create, cleanup and database time are additional. An early stop skips subsequent stages. Follow [worker recovery](fix-worker.md#budgets-kill-switch-and-recovery) if cleanup cannot be established.
 
 Disable `ci-repair.enabled` or remove the worker permit to stop launches. Retain V36 and the audit rows during rollback. Production images, live GitHub operation with this command, Codex, Claude Code and hosted provider integrations require separate qualification. The supported execution path is local and offline.
 
-## Local verification
+## Rootless runtime qualification
 
-The offline Gradle clean build on Java 27 ran 876 tests with PostgreSQL 17 in Testcontainers. It passed 873 and skipped the three opt-in Podman host tests. A temporary Gradle init script set `maxParallelForks = 3` for this run. The PostgreSQL fixture exercised a restricted operator login, stale and superseded observations, a passing-CI reset, concurrent no-progress admission and replay after human resume.
+Run on a [qualified worker host](fix-worker.md#provisioning) with Java 27, rootless Podman and a disposable Docker PostgreSQL service for Testcontainers. Preload an approved local fixture base with `/usr/bin/python3` (3.12+), `/usr/bin/git`, a POSIX shell and standard utilities. Set `FIXTURE_BASE` to its local image ID or reference. Stage only the synthetic files and the shipped verifier as image build context.
 
-`python3 -B -m unittest discover -s ops/ci-repair` passed all three tests, including reproduction on a synthetic tar and a passing result after applying a real Git diff. The packaged command returned `DISABLED` with default configuration. Rootless Podman could not initialize its user namespace on this host, so the three-container execution still requires host qualification.
+```sh
+fixture_context=$(mktemp -d)
+cp src/test/resources/ci-repair/Containerfile src/test/resources/ci-repair/propose.py \
+  src/test/resources/ci-repair/reproduce-ci ops/ci-repair/verify_ci_fix.py "$fixture_context/"
+proposer=$(podman build --network=none --pull=never --build-arg "FIXTURE_BASE=$FIXTURE_BASE" \
+  --target proposer -q "$fixture_context")
+verifier=$(podman build --network=none --pull=never --build-arg "FIXTURE_BASE=$FIXTURE_BASE" \
+  --target verifier -q "$fixture_context")
+./gradlew --offline bootJar
+FIX_WORKER_CI_HOST_CANARY=synthetic FIX_WORKER_CI_PROPOSER="sha256:${proposer#sha256:}" \
+  FIX_WORKER_CI_VERIFIER="sha256:${verifier#sha256:}" \
+  FIX_WORKER_CI_JAR=build/libs/pr-review-orchestrator-0.1.0-SNAPSHOT.jar \
+  ./gradlew --offline test --rerun-tasks --info \
+  --tests '*DatabaseIntegrationTest.packagedCiRepairRunsTwoImagesAndSettlesItsSlot'
+```
+
+Record the commit SHA, kernel, Podman version, image IDs and per-case times. The opt-in fixture runs the packaged command against a scoped database login. It checks a successful repair, a passing baseline, an empty proposal, an out-of-scope edit and an ineffective patch. It checks the private output, attempt digests and container removal. Confirm the positive case used three distinct containers and retained its database reservation throughout. Also exercise the [worker host negative controls](fix-worker.md#verification-and-provider-boundaries) and confirm that stale CI evidence and uncertain cleanup prevent release.
+
+## Verification history
+
+- On [`a710697`](https://github.com/stevdrey/pr-review-orchestrator/commit/a710697c3fa8bee7ddfe6612d9553f3e4e30c852), `./gradlew --offline --init-script <three-fork-init.gradle> clean build` passed 873 of 876 Java tests and skipped the three opt-in Podman host tests. `./gradlew --offline test --tests '*ProposeCiFixTest' --tests '*DatabaseIntegrationTest' --tests '*CiEvidenceTest'` passed all 44 focused tests. `python3 -B -m unittest discover -s ops/ci-repair` passed its three verifier tests.
+- For [`6634811`](https://github.com/stevdrey/pr-review-orchestrator/commit/6634811a5ab2057fa9bcc7a073518cc503741389), the author reported 878 of 881 tests passing with three opt-in skips from `./gradlew --offline clean build`, plus three passing Python verifier tests. The [Java CI run](https://github.com/stevdrey/pr-review-orchestrator/actions/runs/49048061674/job/150870178449) passed Gradle and the Python checks on its merge candidate.
+- Rootless Podman could not initialize its user namespace on the local host. End-to-end rootless qualification remains pending.

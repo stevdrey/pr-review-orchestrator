@@ -103,6 +103,37 @@ class ProposeCiFixTest {
     }
 
     @Test
+    void skipsPatchedVerificationWhenTheProposerReturnsNothing() throws IOException {
+        proposal = new Result(NO_PATCH);
+        assertEquals(NO_PATCH, execute().status());
+        assertEquals(List.of(BASELINE, PROPOSE), stages);
+        assertNull(patchHash);
+    }
+
+    @Test
+    void stopsBeforeProposalIfBaselineCleanupIsUncertain() throws IOException {
+        baseline = new Result(CLEANUP_REQUIRED);
+        assertEquals(CLEANUP_REQUIRED, execute().status());
+        assertEquals(CLEANUP_REQUIRED, settled);
+        assertEquals(List.of(BASELINE), stages);
+        assertNull(patchHash);
+    }
+
+    @Test
+    void fingerprintsTheApprovedWorkflowDiagnosisAndProfileAcrossObservations() {
+        assertEquals(repair.fingerprint(), failureCategory(45, repair.diagnosis(), "regression_45").fingerprint());
+        assertNotEquals(repair.fingerprint(), failureCategory(46, repair.diagnosis(), "regression_45").fingerprint());
+        assertNotEquals(repair.fingerprint(), failureCategory(45, repair.diagnosis(), "another_profile").fingerprint());
+        assertNotEquals(repair.fingerprint(), failureCategory(45, ProposeCiFix.Diagnosis.BUILD_FAILURE,
+                "regression_45").fingerprint());
+    }
+
+    private Repair failureCategory(long workflow, ProposeCiFix.Diagnosis diagnosis, String profile) {
+        return new Repair(repair.source(), UUID.randomUUID(), workflow, diagnosis, profile, repair.verifierImage(),
+                repair.files());
+    }
+
+    @Test
     void verifiesThatTheVerifierCannotReturnAPatchInsteadOfAResult() throws IOException {
         patched = new Result(PROPOSED, PATCH);
         var result = execute();

@@ -39,8 +39,7 @@ ALTER TABLE fix_worker_attempts
         REFERENCES pr_review_transitions (installation_id, repository_id, pr_number, transition_id);
 
 -- The latest observation must belong to this head visit. Admission requires the exact approved observation.
--- Settlement also accepts a newer one that still shows the workflow failed. A head update or confirmation
--- after the approved observation always invalidates it, even at the same SHA.
+-- Settlement accepts a newer failure in the same head visit only if the approved workflow never passed.
 CREATE FUNCTION fix_worker_ci_observation_current(
     p_installation bigint, p_repository bigint, p_pr integer, p_head text, p_observation uuid, p_workflow bigint,
     p_allow_newer boolean
@@ -51,7 +50,8 @@ CREATE FUNCTION fix_worker_ci_observation_current(
             AND (latest.transition_id = p_observation OR (p_allow_newer AND NOT EXISTS (
                 SELECT 1 FROM "${flyway:defaultSchema}".pr_review_transitions visit
                 WHERE (visit.installation_id, visit.repository_id, visit.pr_number) = (p_installation, p_repository, p_pr)
-                    AND visit.action IN ('UPDATE_HEAD', 'CONFIRM_HEAD')
+                    AND (visit.action IN ('UPDATE_HEAD', 'CONFIRM_HEAD') OR visit.ci_status = 'PASSED'
+                        OR p_workflow = ANY(visit.passed_workflow_ids))
                     AND visit.resulting_version > (
                         SELECT approved.resulting_version FROM "${flyway:defaultSchema}".pr_review_transitions approved
                         WHERE (approved.installation_id, approved.repository_id, approved.pr_number,
@@ -86,7 +86,7 @@ BEGIN
 
     -- Compare only with attempts that produced a candidate. Infrastructure failures, unreproduced failures
     -- and earlier pauses tried no repair. A later pass of this workflow or a human resume starts afresh.
-    SELECT a.repair_fingerprint = p_fingerprint AND a.repair_workflow_id = p_workflow
+    SELECT a.repair_fingerprint = p_fingerprint
         AND NOT EXISTS (
             SELECT 1 FROM "${flyway:defaultSchema}".pr_review_transitions reset
             WHERE (reset.installation_id, reset.repository_id, reset.pr_number) = (p_installation, p_repository, p_pr)
@@ -98,6 +98,7 @@ BEGIN
         ON (previous.installation_id, previous.repository_id, previous.pr_number, previous.transition_id)
             = (a.installation_id, a.repository_id, a.pr_number, a.repair_observation_id)
     WHERE (a.installation_id, a.repository_id, a.pr_number) = (p_installation, p_repository, p_pr)
+        AND a.repair_workflow_id = p_workflow
         AND a.head_sha <> p_head AND a.status IN ('PROPOSED', 'STALE', 'TEST_FAILED', 'OUT_OF_SCOPE')
     ORDER BY previous.resulting_version DESC LIMIT 1 INTO repeated;
 
