@@ -17,6 +17,7 @@ ADRs capture persistent architectural intent. **Accepted** means the decision is
 | [0011](0011-repository-review-guidance.md) | Base-pinned repository review guidance and egress approval | Accepted for opt-in deep review. |
 | [0012](0012-ephemeral-fix-worker.md) | Disposable offline worker for approved fix proposals | Accepted for the local operator path. |
 | [0013](0013-fix-worker-database-roles.md) | Scoped database operator and recovery functions for the fix worker | Accepted for the local operator path. |
+| [0014](0014-verified-ci-repair-proposals.md) | Current-head CI diagnosis and independent offline patch verification | Accepted for the local operator path. |
 
 ## Writing a new ADR
 

@@ -35,6 +35,20 @@ class CiEvidenceTest {
         assertEquals(UNKNOWN, new CiEvidence(UUID.randomUUID(), PR, HEAD, Set.of(), List.of(PASS), true).status());
     }
 
+    @Test
+    void listsOnlyUnambiguousWorkflowResultsFromACompleteRead() {
+        var other = new Workflow(4);
+        var runs = List.of(PASS, new Run(WORKFLOW, HEAD, FAILED), new Run(other, HEAD, PASSED));
+        var mixed = new CiEvidence(UUID.randomUUID(), PR, HEAD, Set.of(CHECK, WORKFLOW, other), runs, true);
+        assertEquals(List.of(3L), mixed.failedWorkflows());
+        assertEquals(List.of(4L), mixed.passedWorkflows());
+        var partial = new CiEvidence(UUID.randomUUID(), PR, HEAD, mixed.required(), runs, false);
+        assertEquals(List.of(), partial.failedWorkflows());
+        assertEquals(List.of(), partial.passedWorkflows());
+        var workflowPass = new Run(WORKFLOW, HEAD, PASSED);
+        assertEquals(List.of(), evidence(workflowPass, workflowPass).passedWorkflows());
+    }
+
     private CiEvidence evidence(Run... runs) {
         return new CiEvidence(UUID.randomUUID(), PR, HEAD, Set.of(CHECK, WORKFLOW), List.of(runs), true);
     }

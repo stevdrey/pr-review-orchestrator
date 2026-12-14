@@ -2,10 +2,13 @@ package io.github.stevdrey.prrevieworchestrator.adapters.worker;
 
 import static io.github.stevdrey.prrevieworchestrator.application.ProposeFix.Status.*;
 
+import io.github.stevdrey.prrevieworchestrator.application.ProposeCiFix;
+import io.github.stevdrey.prrevieworchestrator.application.ProposeCiFix.Stage;
 import io.github.stevdrey.prrevieworchestrator.application.ProposeFix;
 import io.github.stevdrey.prrevieworchestrator.application.ProposeFix.Result;
 import io.github.stevdrey.prrevieworchestrator.application.ProposeFix.Status;
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -19,7 +22,7 @@ import java.util.function.BooleanSupplier;
 import tools.jackson.databind.json.JsonMapper;
 
 /** Local rootless Podman on the dedicated worker host. No archive is unpacked by the host. */
-public final class PodmanFixWorker implements ProposeFix.Worker {
+public final class PodmanFixWorker implements ProposeFix.Worker, ProposeCiFix.Worker {
     private static final int CONTROL_SECONDS = 10;
     private static final int CONTROL_BYTES = 4096;
     private static final byte[] EMPTY = {};
@@ -33,7 +36,25 @@ public final class PodmanFixWorker implements ProposeFix.Worker {
 
     @Override
     public Result run(UUID id, String imageId, byte[] source, BooleanSupplier enabled) {
-        if (!imageId.matches("sha256:[0-9a-f]{64}") || source.length > ProposeFix.MAX_SOURCE_BYTES) {
+        return run(id, imageId, source, enabled, null);
+    }
+
+    @Override
+    public Result run(UUID id, Stage stage, String imageId, byte[] source, byte[] payload, BooleanSupplier enabled) {
+        if (source.length > ProposeFix.MAX_SOURCE_BYTES || payload.length > ProposeFix.MAX_PATCH_BYTES) {
+            throw new IllegalArgumentException("INVALID_WORKER_INPUT");
+        }
+        return run(id, imageId, stageInput(source, payload), enabled, stage);
+    }
+
+    static byte[] stageInput(byte[] source, byte[] payload) {
+        return ByteBuffer.allocate(Integer.BYTES + source.length + payload.length)
+                .putInt(source.length).put(source).put(payload).array();
+    }
+
+    private Result run(UUID id, String imageId, byte[] input, BooleanSupplier enabled, Stage stage) {
+        if (!imageId.matches("sha256:[0-9a-f]{64}")
+                || (stage == null && input.length > ProposeFix.MAX_SOURCE_BYTES)) {
             throw new IllegalArgumentException("INVALID_WORKER_INPUT");
         }
         var probe = invoke(List.of("info", "--format", "{{.Host.CgroupsVersion}}/{{json .Host.Security}}"),
@@ -50,7 +71,7 @@ public final class PodmanFixWorker implements ProposeFix.Worker {
             return new Result(WORKER_FAILED);
         }
         try {
-            return inContainer(name, imageId, hooks, seccomp, source, enabled);
+            return inContainer(name, imageId, hooks, seccomp, input, enabled, stage);
         } finally {
             try {
                 Files.deleteIfExists(hooks);
@@ -75,14 +96,17 @@ public final class PodmanFixWorker implements ProposeFix.Worker {
         }
     }
 
-    private Result inContainer(String name, String imageId, Path hooks, Path seccomp, byte[] source,
-            BooleanSupplier enabled) {
-        var created = invoke(createArgs(name, imageId, hooks, seccomp), EMPTY, CONTROL_BYTES, CONTROL_SECONDS, enabled);
+    private Result inContainer(String name, String imageId, Path hooks, Path seccomp, byte[] input,
+            BooleanSupplier enabled, Stage stage) {
+        boolean verification = stage == Stage.BASELINE || stage == Stage.PATCHED;
+        var args = new ArrayList<>(createArgs(name, imageId, hooks, seccomp));
+        if (stage != null) args.add(stage.name());
+        var created = invoke(args, EMPTY, CONTROL_BYTES, CONTROL_SECONDS, enabled);
         if (!created.stopped()) return new Result(CLEANUP_REQUIRED);
         // The attached input is a binary archive and must reach the worker unchanged.
         var execution = created.failure() == null
                 ? invoke(List.of("--hooks-dir=" + hooks, "start", "--attach", "--interactive", "--detach-keys=", "--sig-proxy=false", name),
-                        source, ProposeFix.MAX_PATCH_BYTES, runSeconds, enabled)
+                        input, verification ? CONTROL_BYTES : ProposeFix.MAX_PATCH_BYTES, runSeconds, enabled)
                 : created;
         // Kill and remove by the reserved name even if attach failed or the client was interrupted.
         boolean interrupted = Thread.interrupted();
@@ -95,7 +119,16 @@ public final class PodmanFixWorker implements ProposeFix.Worker {
         }
         if (!execution.stopped() || removed.failure() != null) return new Result(CLEANUP_REQUIRED);
         if (execution.failure() != null) return new Result(execution.failure());
+        if (verification) return verificationResult(stage, execution.output());
         return execution.output().length == 0 ? new Result(NO_PATCH) : new Result(PROPOSED, execution.output());
+    }
+
+    static Result verificationResult(Stage stage, byte[] output) {
+        return new Result(switch (new String(output, StandardCharsets.US_ASCII)) {
+            case "CI_FAILED\n" -> stage == Stage.BASELINE ? CI_REPRODUCED : TEST_FAILED;
+            case "CI_PASSED\n" -> stage == Stage.BASELINE ? NOT_REPRODUCED : CI_VERIFIED;
+            default -> WORKER_FAILED;
+        });
     }
 
     private List<String> createArgs(String name, String imageId, Path hooks, Path seccomp) {

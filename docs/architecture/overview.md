@@ -32,7 +32,7 @@ flowchart TB
 - `adapters/persistence`: PostgreSQL, Flyway, transactional inbox/outbox.
 - `adapters/ai`: optional OpenAI and Claude review decision adapters.
 - `adapters/mcp`: opt-in [MCP tools](../development/mcp-tools.md) for scoped inspection and local pause.
-- `worker`: async dispatcher and an [opt-in offline fix runner](../development/fix-worker.md) with [scoped database operator and recovery roles](../adr/0013-fix-worker-database-roles.md).
+- `worker`: async dispatcher and an [opt-in offline fix runner](../development/fix-worker.md) with [scoped database operator and recovery roles](../adr/0013-fix-worker-database-roles.md). The [CI repair command](../development/ci-repair.md) uses the runner's isolation for baseline reproduction, patch generation and independent verification.
 - `observability`: trace, structured audit metadata, provider latency/cost metrics.
 
 ## Consistency and idempotency

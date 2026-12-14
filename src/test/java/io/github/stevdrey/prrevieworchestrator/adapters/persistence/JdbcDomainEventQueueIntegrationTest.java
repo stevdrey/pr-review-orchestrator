@@ -140,15 +140,32 @@ class JdbcDomainEventQueueIntegrationTest {
                         """, Boolean.class));
                 states.applyLocked(PR, command, null);
             });
-
-            assertEquals(State.WAITING_FOR_REVIEW, lifecycle.find(PR).orElseThrow().state());
             assertEquals(1, countEvents());
             assertEquals(1, countDeliveries());
-            assertEquals(command.id(), jdbc.queryForObject("""
-                    SELECT e.transition_id FROM pr_domain_events e
+
+            // A failed workflow is journaled by the same writer, without UPDATE on the journal.
+            var workflow = new CiEvidence.Workflow(55);
+            var evidence = new CiEvidence(UUID.randomUUID(), PR, HEAD, Set.of(workflow),
+                    List.of(new CiEvidence.Run(workflow, HEAD, Ci.FAILED)), true);
+            new TransactionTemplate(transactions).executeWithoutResult(status -> {
+                PostgresLocks.lockPr(jdbc, PR);
+                jdbc.execute("SET LOCAL ROLE v19_transition_writer");
+                states.reconcileCiLocked(1, evidence);
+            });
+            assertEquals(Ci.FAILED, lifecycle.find(PR).orElseThrow().ci());
+            assertEquals(Boolean.TRUE, jdbc.queryForObject("""
+                    SELECT failed_workflow_ids = ARRAY[55]::bigint[] AND passed_workflow_ids IS NULL
+                    FROM pr_review_transitions WHERE transition_id = ?
+                    """, Boolean.class, evidence.id()));
+
+            assertEquals(State.WAITING_FOR_REVIEW, lifecycle.find(PR).orElseThrow().state());
+            assertEquals(2, countEvents());
+            assertEquals(2, countDeliveries());
+            assertEquals(1, jdbc.queryForObject("""
+                    SELECT count(*) FROM pr_domain_events e
                     JOIN pr_event_deliveries d ON d.event_id = e.id
-                    WHERE d.subscription_id = ? AND d.status = 'PENDING'
-                    """, UUID.class, SUBSCRIBER));
+                    WHERE d.subscription_id = ? AND d.status = 'PENDING' AND e.transition_id = ?
+                    """, Integer.class, SUBSCRIBER, command.id()));
         } finally {
             jdbc.execute("DROP OWNED BY v19_transition_writer");
             jdbc.execute("DROP ROLE v19_transition_writer");

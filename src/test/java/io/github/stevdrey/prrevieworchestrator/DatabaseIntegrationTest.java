@@ -10,19 +10,33 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.jayway.jsonpath.JsonPath;
 import io.github.stevdrey.prrevieworchestrator.adapters.persistence.JdbcFixWorkerAttempts;
 import io.github.stevdrey.prrevieworchestrator.adapters.persistence.JdbcInstallationAuthorization;
+import io.github.stevdrey.prrevieworchestrator.application.ProposeCiFix.Admission;
+import io.github.stevdrey.prrevieworchestrator.application.ProposeCiFix.Diagnosis;
+import io.github.stevdrey.prrevieworchestrator.application.ProposeCiFix.Repair;
+import io.github.stevdrey.prrevieworchestrator.application.ProposeFix;
 import io.github.stevdrey.prrevieworchestrator.application.ProposeFix.Approval;
 import io.github.stevdrey.prrevieworchestrator.application.ProposeFix.Status;
 import io.github.stevdrey.prrevieworchestrator.application.RepositoryAuthorization;
+import io.github.stevdrey.prrevieworchestrator.application.ReviewLifecycle;
+import io.github.stevdrey.prrevieworchestrator.adapters.persistence.JdbcReviewStateStore;
+import io.github.stevdrey.prrevieworchestrator.domain.CiEvidence;
 import io.github.stevdrey.prrevieworchestrator.domain.PullRequestId;
+import io.github.stevdrey.prrevieworchestrator.domain.PullRequestReview;
 import io.github.stevdrey.prrevieworchestrator.domain.RepositoryScope;
+import io.github.stevdrey.prrevieworchestrator.domain.ReviewTransition;
+import io.github.stevdrey.prrevieworchestrator.domain.ReviewTransition.Ci;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
@@ -35,7 +49,9 @@ import org.flywaydb.core.api.FlywayException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.api.function.Executable;
+import org.junit.jupiter.api.io.TempDir;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -47,18 +63,20 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.jdbc.datasource.SingleConnectionDataSource;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.postgresql.PostgreSQLContainer;
 import org.testcontainers.utility.DockerImageName;
 import org.testcontainers.utility.MountableFile;
+import tools.jackson.databind.json.JsonMapper;
 
 @Testcontainers
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 class DatabaseIntegrationTest {
     private static final String HEAD = "a".repeat(40);
     private static final String NEXT_HEAD = "b".repeat(40);
-    private static final int LATEST_MIGRATION = 35;
+    private static final int LATEST_MIGRATION = 36;
 
     @Container
     static final PostgreSQLContainer POSTGRES = new PostgreSQLContainer(DockerImageName.parse(Objects.requireNonNull(
@@ -269,6 +287,401 @@ class DatabaseIntegrationTest {
                 jdbc.execute("DROP ROLE " + role);
             }
         }
+    }
+
+    @Test
+    void ciRepairBindsTheWorkflowAndCurrentObservationAndPausesOnARepeatedFailure() throws Exception {
+        var jdbc = new JdbcTemplate(dataSource);
+        var scope = new RepositoryScope(360, 3601);
+        var pr = new PullRequestId(scope, 7);
+        var other = new PullRequestId(scope, 8);
+        var operatorData = fixWorkerLogin("issue36_operator");
+        var operator = new JdbcTemplate(operatorData);
+        var store = new JdbcFixWorkerAttempts(operator, new DataSourceTransactionManager(operatorData));
+        var lifecycle = new ReviewLifecycle(new JdbcReviewStateStore(jdbc, new DataSourceTransactionManager(dataSource)),
+                new RepositoryAuthorization(Set.of(scope), new JdbcInstallationAuthorization(jdbc)));
+
+        try {
+            openRepairFixture(jdbc, scope);
+            var first = lifecycle.create(pr, HEAD);
+            lifecycle.create(other, HEAD);
+            UUID oldObservation = UUID.randomUUID();
+            first = observeWorkflow(lifecycle, first, oldObservation, 55, Ci.FAILED);
+            UUID observation = UUID.randomUUID();
+            first = observeWorkflow(lifecycle, first, observation, 55, Ci.FAILED);
+            var approved = ciRepair(pr, HEAD, observation, 55);
+            assertEquals(Admission.REJECTED, store.reserve(UUID.randomUUID(), ciRepair(pr, HEAD, oldObservation, 55)));
+            assertEquals(Admission.REJECTED, store.reserve(UUID.randomUUID(), ciRepair(pr, HEAD, observation, 56)));
+            assertEquals(Admission.REJECTED, store.reserve(UUID.randomUUID(), ciRepair(other, HEAD, observation, 55)));
+            assertEquals(Admission.REJECTED, store.reserve(UUID.randomUUID(), ciRepair(pr, NEXT_HEAD, observation, 55)));
+            assertJdbcState("42501", () -> operator.update("UPDATE fix_worker_attempts SET status = 'PROPOSED'"));
+
+            var admitted = UUID.randomUUID();
+            assertEquals(Admission.RESERVED, store.reserve(admitted, approved));
+            assertEquals(Admission.REJECTED, store.reserve(UUID.randomUUID(), approved));
+            assertThrows(IllegalStateException.class,
+                    () -> store.finish(admitted, approved.source(), Status.PROPOSED, "d".repeat(64)));
+            first = observeWorkflow(lifecycle, first, UUID.randomUUID(), 55, Ci.FAILED);
+            // The workflow still fails on the same head visit, so the newer observation keeps the proposal.
+            assertEquals(Status.PROPOSED, store.finish(admitted, approved, Status.PROPOSED, "d".repeat(64)));
+            assertEquals("d".repeat(64), jdbc.queryForObject("SELECT patch_sha256 FROM fix_worker_attempts WHERE attempt_id = ?",
+                    String.class, admitted));
+
+            // A green observation breaks comparison with the previous repair attempt.
+            first = observeWorkflow(lifecycle, first, UUID.randomUUID(), 55, Ci.PASSED);
+            var next = changeRepairHead(lifecycle, first, NEXT_HEAD);
+            var nextObservation = UUID.randomUUID();
+            next = observeWorkflow(lifecycle, next, nextObservation, 55, Ci.FAILED);
+            var nextRepair = ciRepair(pr, NEXT_HEAD, nextObservation, 55);
+            var nextId = UUID.randomUUID();
+            assertEquals(Admission.RESERVED, store.reserve(nextId, nextRepair));
+            assertEquals(Status.PROPOSED, store.finish(nextId, nextRepair, Status.PROPOSED, "d".repeat(64)));
+
+            // A candidate and a later pass for workflow 56 leave workflow 55's history intact.
+            var third = changeRepairHead(lifecycle, next, "3".repeat(40));
+            var thirdObservation = UUID.randomUUID();
+            third = observeRepairWorkflows(lifecycle, third, thirdObservation, Ci.FAILED, Ci.FAILED);
+            var otherRepair = ciRepair(pr, third.headSha(), thirdObservation, 56);
+            var otherId = UUID.randomUUID();
+            assertEquals(Admission.RESERVED, store.reserve(otherId, otherRepair));
+            assertEquals(Status.TEST_FAILED, store.finish(otherId, otherRepair, Status.TEST_FAILED, null));
+            third = observeRepairWorkflows(lifecycle, third, UUID.randomUUID(), Ci.FAILED, Ci.PASSED);
+            String fourthHead = "4".repeat(40);
+            var fourth = changeRepairHead(lifecycle, third, fourthHead);
+            var fourthObservation = UUID.randomUUID();
+            fourth = observeRepairWorkflows(lifecycle, fourth, fourthObservation, Ci.FAILED, Ci.FAILED);
+            var repeated = ciRepair(pr, fourthHead, fourthObservation, 55);
+            var pauseId = UUID.randomUUID();
+            try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
+                var attemptA = workers.submit(() -> store.reserve(pauseId, repeated));
+                var attemptB = workers.submit(() -> store.reserve(UUID.randomUUID(), repeated));
+                assertEquals(Set.of(Admission.CI_NO_PROGRESS, Admission.REJECTED),
+                        Set.of(attemptA.get(5, TimeUnit.SECONDS), attemptB.get(5, TimeUnit.SECONDS)));
+            }
+            var paused = lifecycle.find(pr).orElseThrow();
+            assertEquals(fourth.version() + 1, paused.version());
+            assertEquals(PullRequestReview.Intervention.NO_PROGRESS, paused.intervention());
+            assertEquals(1, jdbc.queryForObject("""
+                    SELECT count(*) FROM fix_worker_attempts a JOIN pr_review_transitions t
+                        ON a.attempt_id = t.transition_id AND a.installation_id = t.installation_id
+                    WHERE a.installation_id = 360 AND a.status = 'CI_NO_PROGRESS' AND t.action = 'STOP_NO_PROGRESS'
+                    """, Integer.class));
+            var resumed = lifecycle.apply(pr, new ReviewTransition(UUID.randomUUID(), paused.version(), fourthHead,
+                    ReviewTransition.Action.RESUME, null, repairGates()));
+            assertEquals(Admission.REJECTED, store.reserve(UUID.randomUUID(), repeated));
+            assertEquals(resumed, lifecycle.find(pr).orElseThrow());
+        } finally {
+            closeRepairFixture(jdbc, scope);
+        }
+    }
+
+    @Test
+    void ciRepairComparesOnlyTriedRepairsAndChecksTheWorkflowAtRelease() throws Exception {
+        var jdbc = new JdbcTemplate(dataSource);
+        var scope = new RepositoryScope(361, 3611);
+        var operatorData = fixWorkerLogin("issue36_operator");
+        var store = new JdbcFixWorkerAttempts(new JdbcTemplate(operatorData), new DataSourceTransactionManager(operatorData));
+        var lifecycle = new ReviewLifecycle(new JdbcReviewStateStore(jdbc, new DataSourceTransactionManager(dataSource)),
+                new RepositoryAuthorization(Set.of(scope), new JdbcInstallationAuthorization(jdbc)));
+        String c = "c".repeat(40), d = "d".repeat(40), e = "e".repeat(40);
+        try {
+            openRepairFixture(jdbc, scope);
+
+            // An infrastructure failure tried no repair. A human resume starts a fresh comparison.
+            var pr = new PullRequestId(scope, 7);
+            var review = lifecycle.create(pr, HEAD);
+            review = attemptRepair(lifecycle, store, review, Admission.RESERVED, Status.WORKER_FAILED);
+            review = changeRepairHead(lifecycle, review, NEXT_HEAD);
+            review = attemptRepair(lifecycle, store, review, Admission.RESERVED, Status.TEST_FAILED);
+            review = changeRepairHead(lifecycle, review, c);
+            review = attemptRepair(lifecycle, store, review, Admission.CI_NO_PROGRESS, null);
+            review = lifecycle.apply(pr, new ReviewTransition(UUID.randomUUID(), review.version(), c,
+                    ReviewTransition.Action.RESUME, null, repairGates()));
+            review = changeRepairHead(lifecycle, review, d);
+            review = attemptRepair(lifecycle, store, review, Admission.RESERVED, Status.TEST_FAILED);
+            review = changeRepairHead(lifecycle, review, e);
+            attemptRepair(lifecycle, store, review, Admission.CI_NO_PROGRESS, null);
+
+            // The repaired workflow passed on the next head even though another required workflow failed.
+            review = lifecycle.create(new PullRequestId(scope, 8), HEAD);
+            review = attemptRepair(lifecycle, store, review, Admission.RESERVED, Status.TEST_FAILED);
+            review = changeRepairHead(lifecycle, review, NEXT_HEAD);
+            review = observeRepairWorkflows(lifecycle, review, UUID.randomUUID(), Ci.PASSED, Ci.FAILED);
+            assertEquals(Ci.FAILED, review.ci());
+            review = changeRepairHead(lifecycle, review, c);
+            attemptRepair(lifecycle, store, review, Admission.RESERVED, Status.TEST_FAILED);
+
+            // A pass, or a new visit to the same SHA, makes a verified proposal stale.
+            for (boolean confirmed : List.of(false, true)) {
+                review = lifecycle.create(new PullRequestId(scope, confirmed ? 10 : 9), HEAD);
+                var observation = UUID.randomUUID();
+                review = observeWorkflow(lifecycle, review, observation, 55, Ci.FAILED);
+                var repair = ciRepair(review.pr(), HEAD, observation, 55);
+                var id = UUID.randomUUID();
+                assertEquals(Admission.RESERVED, store.reserve(id, repair));
+                if (confirmed) {
+                    review = lifecycle.apply(review.pr(), new ReviewTransition(UUID.randomUUID(), review.version(), HEAD,
+                            ReviewTransition.Action.CONFIRM_HEAD, null, repairGates()));
+                }
+                observeWorkflow(lifecycle, review, UUID.randomUUID(), 55, confirmed ? Ci.FAILED : Ci.PASSED);
+                assertEquals(Status.STALE, store.finish(id, repair, Status.PROPOSED, "d".repeat(64)));
+            }
+
+            // A transient pass of the approved workflow ends that approval, even if it fails again.
+            // Passing only the other workflow remains compatible with the same failed approval.
+            for (boolean approvedWorkflowPassed : List.of(false, true)) {
+                review = lifecycle.create(new PullRequestId(scope, approvedWorkflowPassed ? 12 : 11), HEAD);
+                var observation = UUID.randomUUID();
+                review = observeRepairWorkflows(lifecycle, review, observation, Ci.FAILED, Ci.FAILED);
+                var repair = ciRepair(review.pr(), HEAD, observation, 55);
+                var id = UUID.randomUUID();
+                assertEquals(Admission.RESERVED, store.reserve(id, repair));
+                review = approvedWorkflowPassed
+                        ? observeRepairWorkflows(lifecycle, review, UUID.randomUUID(), Ci.PASSED, Ci.FAILED)
+                        : observeRepairWorkflows(lifecycle, review, UUID.randomUUID(), Ci.FAILED, Ci.PASSED);
+                assertEquals(Ci.FAILED, review.ci());
+                observeRepairWorkflows(lifecycle, review, UUID.randomUUID(), Ci.FAILED, Ci.FAILED);
+                String digest = "d".repeat(64);
+                assertEquals(approvedWorkflowPassed ? Status.STALE : Status.PROPOSED,
+                        store.finish(id, repair, Status.PROPOSED, digest));
+                assertEquals(approvedWorkflowPassed ? null : digest, jdbc.queryForObject(
+                        "SELECT patch_sha256 FROM fix_worker_attempts WHERE attempt_id = ?", String.class, id));
+            }
+
+            review = lifecycle.create(new PullRequestId(scope, 13), HEAD);
+            review = attemptRepair(lifecycle, store, review, Admission.RESERVED, Status.NO_PATCH);
+            review = attemptRepair(lifecycle, store, review, Admission.REJECTED, null);
+            review = changeRepairHead(lifecycle, review, NEXT_HEAD);
+            review = attemptRepair(lifecycle, store, review, Admission.RESERVED, Status.NO_PATCH);
+            review = attemptRepair(lifecycle, store, review, Admission.REJECTED, null);
+            assertNull(review.intervention());
+
+            review = lifecycle.create(new PullRequestId(scope, 14), HEAD);
+            review = attemptRepair(lifecycle, store, review, Admission.RESERVED, Status.TEST_FAILED);
+            review = changeRepairHead(lifecycle, review, NEXT_HEAD);
+            var newFailure = UUID.randomUUID();
+            observeWorkflow(lifecycle, review, newFailure, 55, Ci.FAILED);
+            var originalProfile = ciRepair(review.pr(), NEXT_HEAD, newFailure, 55);
+            var changedProfile = new Repair(originalProfile.source(), newFailure, 55, originalProfile.diagnosis(),
+                    "another-regression", originalProfile.verifierImage(), originalProfile.files());
+            var changedId = UUID.randomUUID();
+            assertEquals(Admission.RESERVED, store.reserve(changedId, changedProfile));
+            assertEquals(Status.TEST_FAILED, store.finish(changedId, changedProfile, Status.TEST_FAILED, null));
+        } finally {
+            closeRepairFixture(jdbc, scope);
+        }
+    }
+
+    @Test
+    void ciRepairPauseDoesNotDeadlockWithAManualReservation() throws Exception {
+        var jdbc = new JdbcTemplate(dataSource);
+        var scope = new RepositoryScope(362, 3621);
+        var pr = new PullRequestId(scope, 7);
+        var operatorData = fixWorkerLogin("issue36_operator");
+        var store = new JdbcFixWorkerAttempts(new JdbcTemplate(operatorData), new DataSourceTransactionManager(operatorData));
+        var lifecycle = new ReviewLifecycle(new JdbcReviewStateStore(jdbc, new DataSourceTransactionManager(dataSource)),
+                new RepositoryAuthorization(Set.of(scope), new JdbcInstallationAuthorization(jdbc)));
+        try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
+            openRepairFixture(jdbc, scope);
+            jdbc.update("""
+                    INSERT INTO fix_worker_operators (installation_id, repository_id, database_role, operator_id)
+                    VALUES (362, 3621, current_user, 123)
+                    """);
+            var review = attemptRepair(lifecycle, store, lifecycle.create(pr, HEAD), Admission.RESERVED, Status.TEST_FAILED);
+            review = changeRepairHead(lifecycle, review, NEXT_HEAD);
+            var observation = UUID.randomUUID();
+            observeWorkflow(lifecycle, review, observation, 55, Ci.FAILED);
+
+            // The manual reservation already holds its state-row share lock when the CI repair decides to pause.
+            var ciRepair = new TransactionTemplate(new DataSourceTransactionManager(dataSource)).execute(tx -> {
+                jdbc.queryForList("SELECT 1 FROM pr_review_states WHERE installation_id = 362 FOR SHARE");
+                var pausing = workers.submit(() -> store.reserve(UUID.randomUUID(), ciRepair(pr, NEXT_HEAD, observation, 55)));
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+                while (!Boolean.TRUE.equals(jdbc.queryForObject(
+                        "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted)", Boolean.class))) {
+                    assertTrue(System.nanoTime() < deadline, "The CI repair did not wait for the state row");
+                    Thread.onSpinWait();
+                }
+                assertEquals(Boolean.TRUE, jdbc.queryForObject(
+                        "SELECT reserve_fix_worker_attempt(?, 362, 3621, 7, ?, 123, ?, ?)", Boolean.class,
+                        UUID.randomUUID(), NEXT_HEAD, "c".repeat(64), "sha256:" + "a".repeat(64)));
+                return pausing;
+            });
+            assertEquals(Admission.REJECTED, ciRepair.get(5, TimeUnit.SECONDS));
+        } finally {
+            closeRepairFixture(jdbc, scope);
+        }
+    }
+
+    @Test
+    @EnabledIfEnvironmentVariable(named = "FIX_WORKER_CI_HOST_CANARY", matches = "synthetic")
+    void packagedCiRepairRunsTwoImagesAndSettlesItsSlot(@TempDir Path staging) throws Exception {
+        var jdbc = new JdbcTemplate(dataSource);
+        var scope = new RepositoryScope(363, 3631);
+        var lifecycle = new ReviewLifecycle(new JdbcReviewStateStore(jdbc, new DataSourceTransactionManager(dataSource)),
+                new RepositoryAuthorization(Set.of(scope), new JdbcInstallationAuthorization(jdbc)));
+        var jar = Path.of(Objects.requireNonNull(System.getenv("FIX_WORKER_CI_JAR"))).toAbsolutePath();
+        assertTrue(Files.isRegularFile(jar), "Build the packaged command first");
+        String proposer = System.getenv("FIX_WORKER_CI_PROPOSER");
+        String verifier = System.getenv("FIX_WORKER_CI_VERIFIER");
+        assertTrue(proposer != null && proposer.matches("sha256:[0-9a-f]{64}"));
+        assertTrue(verifier != null && verifier.matches("sha256:[0-9a-f]{64}") && !verifier.equals(proposer));
+
+        try {
+            openRepairFixture(jdbc, scope);
+            var cases = List.of(
+                    Map.entry("success", Status.PROPOSED),
+                    Map.entry("success", Status.NOT_REPRODUCED),
+                    Map.entry("empty", Status.NO_PATCH),
+                    Map.entry("outside", Status.OUT_OF_SCOPE),
+                    Map.entry("ineffective", Status.TEST_FAILED));
+            int prNumber = 0;
+            for (var scenario : cases) {
+                var pr = new PullRequestId(scope, ++prNumber);
+                var review = lifecycle.create(pr, HEAD);
+                var observation = UUID.randomUUID();
+                observeWorkflow(lifecycle, review, observation, 55, Ci.FAILED);
+
+                Path directory = Files.createDirectory(staging.resolve("case-" + pr.number()));
+                Files.writeString(directory.resolve("value.txt"), scenario.getValue() == Status.NOT_REPRODUCED
+                        ? "new\n" : "old\n");
+                Path archive = directory.resolve("source.tar");
+                var tar = new ProcessBuilder("tar", "-C", directory.toString(), "--mode=0644", "-cf",
+                        archive.toString(), "value.txt").redirectError(ProcessBuilder.Redirect.INHERIT).start();
+                assertTrue(tar.waitFor(10, TimeUnit.SECONDS));
+                assertEquals(0, tar.exitValue());
+                String archiveHash = ProposeFix.sha256(Files.readAllBytes(archive));
+                Path permit = Files.createFile(directory.resolve("permit"));
+                Path output = directory.resolve("proposal.patch");
+                Path transcript = directory.resolve("command.log");
+                var command = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                        "-jar", jar.toString(), "propose-ci-fix", HEAD, archiveHash, archive.toString(),
+                        output.toString(), observation.toString(), "TEST_FAILURE").redirectErrorStream(true)
+                        .redirectOutput(transcript.toFile());
+                var environment = command.environment();
+                environment.keySet().retainAll(Set.of("PATH", "HOME", "XDG_RUNTIME_DIR"));
+                environment.put("DB_URL", POSTGRES.getJdbcUrl());
+                environment.put("DB_USER", "issue36_operator");
+                environment.put("DB_PASSWORD", "fix-worker-fixture-only");
+                environment.put("SPRING_APPLICATION_JSON", ciCanaryConfiguration(pr, permit, proposer, verifier,
+                        scenario.getKey()));
+                long started = System.nanoTime();
+                var process = command.start();
+                if (!process.waitFor(160, TimeUnit.SECONDS)) {
+                    process.destroyForcibly();
+                    throw new AssertionError("Packaged repair exceeded the fixture deadline");
+                }
+                String result = Files.readString(transcript).strip();
+                assertEquals(scenario.getValue().name(), result);
+                boolean proposed = scenario.getValue() == Status.PROPOSED;
+                assertEquals(proposed || scenario.getValue() == Status.NO_PATCH ? 0 : 1, process.exitValue());
+                assertEquals(proposed, Files.exists(output));
+                if (proposed) {
+                    assertEquals(PosixFilePermissions.fromString("rw-------"), Files.getPosixFilePermissions(output));
+                    assertTrue(Files.readString(output).endsWith("-old\n+new\n"));
+                }
+                var attempt = jdbc.queryForMap("""
+                        SELECT attempt_id, status, archive_sha256, patch_sha256, image_id, repair_verifier_image_id
+                        FROM fix_worker_attempts WHERE installation_id = ? AND repository_id = ? AND pr_number = ?
+                        """, scope.installationId(), scope.repositoryId(), pr.number());
+                assertEquals(result, attempt.get("status"));
+                assertEquals(archiveHash, attempt.get("archive_sha256"));
+                assertEquals(proposer, attempt.get("image_id"));
+                assertEquals(verifier, attempt.get("repair_verifier_image_id"));
+                assertEquals(proposed ? ProposeFix.sha256(Files.readAllBytes(output)) : null, attempt.get("patch_sha256"));
+                var container = new ProcessBuilder("/usr/bin/podman", "--remote=false", "container", "exists",
+                        "pr-fix-" + attempt.get("attempt_id")).start();
+                assertTrue(container.waitFor(10, TimeUnit.SECONDS));
+                assertEquals(1, container.exitValue(), "The repair container must have been removed");
+                System.out.printf("CI repair fixture %s %s: %d ms, attempt %s%n", scenario.getKey(), result,
+                        TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started), attempt.get("attempt_id"));
+            }
+        } finally {
+            closeRepairFixture(jdbc, scope);
+        }
+    }
+
+    private String ciCanaryConfiguration(PullRequestId pr, Path permit, String proposer, String verifier, String profile) {
+        return JsonMapper.shared().writeValueAsString(Map.of("orchestrator", Map.of(
+                "github", Map.of("repositories", Map.of(Long.toString(pr.scope().installationId()),
+                        List.of(pr.scope().repositoryId()))),
+                "fix-worker", Map.of("enabled", true, "permit-file", permit.toString(),
+                        "installation-id", pr.scope().installationId(), "repository-id", pr.scope().repositoryId(),
+                        "pr-number", pr.number(), "operator-id", 123, "image-id", proposer, "timeout-seconds", 20,
+                        "ci-repair", Map.of("enabled", true, "workflow-id", 55, "test-profile", profile,
+                                "verifier-image-id", verifier, "files", "value.txt")))));
+    }
+
+    private PullRequestReview attemptRepair(ReviewLifecycle lifecycle, JdbcFixWorkerAttempts store,
+            PullRequestReview review, Admission admission, Status outcome) {
+        var observation = UUID.randomUUID();
+        observeWorkflow(lifecycle, review, observation, 55, Ci.FAILED);
+        var repair = ciRepair(review.pr(), review.headSha(), observation, 55);
+        var id = UUID.randomUUID();
+        assertEquals(admission, store.reserve(id, repair));
+        if (admission == Admission.RESERVED) assertEquals(outcome, store.finish(id, repair, outcome, null));
+        return lifecycle.find(review.pr()).orElseThrow();
+    }
+
+    private void openRepairFixture(JdbcTemplate jdbc, RepositoryScope scope) {
+        jdbc.execute("CREATE ROLE issue36_operator LOGIN PASSWORD 'fix-worker-fixture-only'");
+        jdbc.execute("""
+                GRANT EXECUTE ON FUNCTION fix_worker_operator_allowed(bigint, bigint, bigint),
+                    reserve_ci_repair(uuid, bigint, bigint, integer, text,
+                    bigint, text, text, uuid, bigint, text, text, text),
+                    finish_ci_repair(uuid, bigint, bigint, integer, text, bigint, text, text),
+                    finish_fix_worker_attempt(uuid, bigint, bigint, integer, text, bigint, text, text)
+                TO issue36_operator
+                """);
+        jdbc.update("INSERT INTO installations (installation_id, account_id) VALUES (?, 36)", scope.installationId());
+        jdbc.update("""
+                INSERT INTO installation_repositories (installation_id, repository_id, enabled)
+                VALUES (?, ?, true)
+                """, scope.installationId(), scope.repositoryId());
+        jdbc.update("""
+                INSERT INTO fix_worker_operators (installation_id, repository_id, database_role, operator_id)
+                VALUES (?, ?, 'issue36_operator', 123)
+                """, scope.installationId(), scope.repositoryId());
+    }
+
+    private void closeRepairFixture(JdbcTemplate jdbc, RepositoryScope scope) {
+        for (String table : List.of("fix_worker_attempts", "fix_worker_operators", "pr_domain_events",
+                "pr_review_transitions", "pr_review_states", "installation_repositories", "installations")) {
+            jdbc.update("DELETE FROM " + table + " WHERE installation_id = ?", scope.installationId());
+        }
+        jdbc.execute("DROP OWNED BY issue36_operator");
+        jdbc.execute("DROP ROLE issue36_operator");
+    }
+
+    private Repair ciRepair(PullRequestId pr, String head, UUID observation, long workflow) {
+        return new Repair(new Approval(pr, head, 123, "c".repeat(64), "sha256:" + "a".repeat(64)),
+                observation, workflow, Diagnosis.TEST_FAILURE, "regression", "sha256:" + "b".repeat(64),
+                Set.of("src/main.txt"));
+    }
+
+    private PullRequestReview observeWorkflow(ReviewLifecycle lifecycle, PullRequestReview review, UUID id,
+            long workflowId, Ci status) {
+        var workflow = new CiEvidence.Workflow(workflowId);
+        return lifecycle.reconcileCi(review.version(), new CiEvidence(id, review.pr(), review.headSha(),
+                Set.of(workflow), List.of(new CiEvidence.Run(workflow, review.headSha(), status)), true));
+    }
+
+    private PullRequestReview observeRepairWorkflows(ReviewLifecycle lifecycle, PullRequestReview review, UUID id,
+            Ci firstStatus, Ci secondStatus) {
+        var first = new CiEvidence.Workflow(55);
+        var second = new CiEvidence.Workflow(56);
+        return lifecycle.reconcileCi(review.version(), new CiEvidence(id, review.pr(), review.headSha(), Set.of(first, second),
+                List.of(new CiEvidence.Run(first, review.headSha(), firstStatus),
+                        new CiEvidence.Run(second, review.headSha(), secondStatus)), true));
+    }
+
+    private PullRequestReview changeRepairHead(ReviewLifecycle lifecycle, PullRequestReview review, String head) {
+        return lifecycle.apply(review.pr(), new ReviewTransition(UUID.randomUUID(), review.version(), review.headSha(),
+                ReviewTransition.Action.UPDATE_HEAD, head, repairGates()));
+    }
+
+    private ReviewTransition.Gates repairGates() {
+        return new ReviewTransition.Gates(true, false, false, false, false, Ci.UNKNOWN);
     }
 
     @Test

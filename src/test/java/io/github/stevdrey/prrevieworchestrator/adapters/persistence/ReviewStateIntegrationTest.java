@@ -1292,6 +1292,18 @@ class ReviewStateIntegrationTest {
                 prior.version(), prior.headSha(), action.name(), next.version(), next.headSha(), next.state().name());
     }
 
+    /** The V14 writer has no per-workflow journal columns. */
+    private PullRequestReview legacyPassingCi(JdbcTemplate target, JdbcReviewStateStore stateStore, PullRequestId pr) {
+        stateStore.create(pr, HEAD, () -> {});
+        target.update("UPDATE pr_review_states SET version = 1, ci_status = 'PASSED' WHERE pr_number = ?", pr.number());
+        target.update("""
+                INSERT INTO pr_review_transitions (installation_id, repository_id, pr_number, transition_id,
+                    expected_version, expected_head_sha, action, resulting_version, resulting_head_sha, resulting_state, ci_status)
+                VALUES (?, ?, ?, ?, 0, ?, 'RECONCILE_CI', 1, ?, 'NEW', 'PASSED')
+                """, pr.scope().installationId(), pr.scope().repositoryId(), pr.number(), UUID.randomUUID(), HEAD, HEAD);
+        return stateStore.find(pr, () -> {}).orElseThrow();
+    }
+
     @Test
     void databaseRejectsInconsistentEvidenceAndPauseSnapshots() {
         lifecycle.create(FIRST, HEAD);
@@ -1321,7 +1333,7 @@ class ReviewStateIntegrationTest {
                            (101, 1001, 8, ?, 'PAUSED', 'READY_FOR_HUMAN', ?, ?)
                     """, HEAD, HEAD, HEAD, HEAD, HEAD, HEAD);
             var latest = Flyway.configure().dataSource(dataSource).schemas(schema).defaultSchema(schema).load();
-            assertEquals(22, latest.migrate().migrationsExecuted);
+            assertEquals(23, latest.migrate().migrationsExecuted);
             assertEquals("DEEP_REVIEW", jdbc.queryForObject(
                     "SELECT state FROM ci_upgrade_fixture.pr_review_states WHERE pr_number = 7", String.class));
             assertEquals(Map.of("state", "PAUSED", "resume_state", "DEEP_REVIEW", "ci_status", "UNKNOWN", "deep_clean_sha", HEAD),
@@ -1352,8 +1364,8 @@ class ReviewStateIntegrationTest {
             scopedJdbc.update("INSERT INTO installation_repositories (installation_id, repository_id, enabled) VALUES (101, 1001, true)");
             var stateStore = new JdbcReviewStateStore(scopedJdbc, transactions);
             var validPr = new PullRequestId(FIRST.scope(), 8);
-            var passing = stateStore.reconcileCi(0, ci(stateStore.create(FIRST, HEAD, () -> {}), Ci.PASSED), () -> {});
-            var valid = stateStore.reconcileCi(0, ci(stateStore.create(validPr, HEAD, () -> {}), Ci.PASSED), () -> {});
+            var passing = legacyPassingCi(scopedJdbc, stateStore, FIRST);
+            var valid = legacyPassingCi(scopedJdbc, stateStore, validPr);
             new TransactionTemplate(transactions).executeWithoutResult(status ->
                     applyLegacyHeadWrite(scopedJdbc, passing, UPDATE_HEAD, NEXT));
             assertEquals(Ci.PASSED, stateStore.find(FIRST, () -> {}).orElseThrow().ci());
@@ -1381,7 +1393,7 @@ class ReviewStateIntegrationTest {
                     """, requestId, snapshot.id(), "2".repeat(64));
 
             var latest = Flyway.configure().dataSource(scoped).schemas(schema).load();
-            assertEquals(21, latest.migrate().migrationsExecuted);
+            assertEquals(22, latest.migrate().migrationsExecuted);
             var fixed = stateStore.find(FIRST, () -> {}).orElseThrow();
             assertEquals(Ci.UNKNOWN, fixed.ci());
             assertEquals(NEXT, fixed.headSha());

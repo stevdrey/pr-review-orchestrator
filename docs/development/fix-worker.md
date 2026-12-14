@@ -84,4 +84,4 @@ Preload the test base image locally before the fixture build. Local verification
 
 The V34 packaged-command check used a non-superuser migration owner and an operator with function execution privileges. It produced a mode 0600 patch and confirmed the operator login and patch digest in the audit.
 
-Native Codex, Claude Code and provider API calls require separately qualified integrations. The shipped worker is offline and has no provider accounting or entitlement dependency. Automated CI diagnosis, applying and verifying patch contents, GitHub publication, pushes and merge approvals are separate workflows.
+Native Codex, Claude Code and provider API calls require separately qualified integrations. The shipped worker is offline and has no provider accounting or entitlement dependency. Use the separate [CI repair command](ci-repair.md) for operator-approved workflow diagnosis and patch verification. GitHub publication, pushes and merge approvals have their own authorization.
