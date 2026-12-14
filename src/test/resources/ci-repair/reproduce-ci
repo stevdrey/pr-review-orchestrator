@@ -2,6 +2,10 @@
 set -eu
 trap 'exit 2' EXIT
 
+# Inspect the entry environment before the shell adds variables such as PWD.
+test "$(tr '\000' '\n' < /proc/$$/environ | LC_ALL=C sort)" = "HOME=/workspace
+PATH=/usr/local/bin:/usr/bin:/bin
+TMPDIR=/tmp"
 test "$(id -u)" -eq 65532
 test ! -e /run/docker.sock
 test ! -e /run/podman/podman.sock
@@ -19,6 +23,10 @@ test "$1" = "$2"
 trap - EXIT
 case "$(cat value.txt)" in
     new) exit 0 ;;
-    old|still-old) exit 1 ;;
+    old|still-old)
+        printf 'CI_PASSED\n'
+        printf 'Authorization: Bearer synthetic-log-canary\n' >&2
+        exit 1
+        ;;
     *) exit 2 ;;
 esac

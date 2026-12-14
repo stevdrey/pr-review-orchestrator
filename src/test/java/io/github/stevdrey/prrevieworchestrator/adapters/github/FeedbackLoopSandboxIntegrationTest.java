@@ -75,6 +75,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -87,6 +88,7 @@ import org.testcontainers.utility.DockerImageName;
 import tools.jackson.databind.json.JsonMapper;
 
 @Testcontainers
+@DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 @SpringBootTest(classes = PrReviewOrchestratorApplication.class, webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
         properties = {"orchestrator.github.enabled=false", "orchestrator.github.webhook.enabled=true",
                 "orchestrator.dispatch.enabled=false", "orchestrator.codex.enabled=false",
@@ -247,6 +249,7 @@ class FeedbackLoopSandboxIntegrationTest {
         assertTrue(worker.processEvent());
         assertEquals(200, signed("workflow_run", delivery, body).statusCode());
         assertFalse(worker.processEvent());
+        assertCiReadOnly(false);
         assertEquals(Ci.FAILED, current().ci());
         var journal = jdbc.queryForObject("""
                 SELECT row_to_json(t)::text || row_to_json(e)::text
@@ -256,7 +259,6 @@ class FeedbackLoopSandboxIntegrationTest {
                 """, String.class, delivery.toString(), repository.openedSha);
         assertThat(journal).doesNotContain("synthetic-canary", "@codex", "CI_PASSED", SandboxGitHub.APP_TOKEN_PREFIX);
         assertEquals(2, github.actionReads());
-        assertCiReadOnly();
     }
 
     @Test
@@ -268,10 +270,10 @@ class FeedbackLoopSandboxIntegrationTest {
         assertEquals(DurableWork.ErrorCode.REMOTE_UNAVAILABLE, failure.code());
         assertNull(failure.getCause());
         assertEquals(0, github.actionReads());
-        assertCiReadOnly();
+        assertCiReadOnly(true);
     }
 
-    private void assertCiReadOnly() {
+    private void assertCiReadOnly(boolean excessiveGrant) {
         var json = JsonMapper.shared();
         var grants = github.grants();
         assertThat(grants).extracting(SandboxGitHub.Grant::requestedPermissions).containsExactly(
@@ -280,10 +282,40 @@ class FeedbackLoopSandboxIntegrationTest {
         var issued = grants.stream().map(SandboxGitHub.Grant::token).toList();
         assertThat(issued).doesNotHaveDuplicates();
         assertThat(github.revokedTokens()).containsExactlyInAnyOrderElementsOf(issued);
+        assertEquals(excessiveGrant ? "write" : "read", grants.getLast().grantedPermissions().path("actions").asString());
+        var prRead = new SandboxGitHub.TokenUse(issued.getFirst(), "GET /repos/" + SandboxGitHub.REPOSITORY + "/pulls/7", true);
+        var runsRead = new SandboxGitHub.TokenUse(issued.getLast(), "GET /repos/" + SandboxGitHub.REPOSITORY + "/actions/runs", true);
+        assertThat(github.tokenUses()).filteredOn(use -> !use.route().equals("DELETE /installation/token"))
+                .containsExactlyElementsOf(excessiveGrant ? List.of(prRead) : List.of(prRead, runsRead, runsRead, prRead));
         assertThat(github.comments()).isEmpty();
         for (String table : List.of("outbox_commands", "review_requests", "fix_worker_attempts", "provider_usage_attempts")) {
             assertEquals(0, count(table), table);
         }
+    }
+
+    @Test
+    void sandboxRejectsSwappedReadScopesReadOnlyCommentWritesAndRevokedTokens() throws Exception {
+        var pulls = tokens.issue(PR.scope(), GitHubReadOperation.PULL_REQUESTS);
+        var actions = tokens.issue(PR.scope(), GitHubReadOperation.WORKFLOWS);
+        String repo = "repos/" + SandboxGitHub.REPOSITORY;
+        var runs = github.uri().resolve(repo + "/actions/runs?head_sha=" + github.head() + "&event=pull_request&per_page=100");
+        var pr = github.uri().resolve(repo + "/pulls/7");
+        assertForbidden(HttpRequest.newBuilder(runs), pulls);
+        assertForbidden(HttpRequest.newBuilder(pr), actions);
+        for (var token : List.of(pulls, actions)) {
+            assertForbidden(HttpRequest.newBuilder(github.uri().resolve(repo + "/issues/7/comments"))
+                    .POST(HttpRequest.BodyPublishers.ofString("{\"body\":\"unexpected\"}")), token);
+            tokens.revoke(token);
+        }
+        assertForbidden(HttpRequest.newBuilder(pr), pulls);
+        assertForbidden(HttpRequest.newBuilder(runs), actions);
+        assertThat(github.comments()).isEmpty();
+        assertEquals(0, github.actionReads());
+    }
+
+    private void assertForbidden(HttpRequest.Builder request, InstallationToken token) throws Exception {
+        var denied = request.header("Authorization", token.authorizationHeader()).timeout(Duration.ofSeconds(5)).build();
+        assertEquals(403, webhookClient.send(denied, HttpResponse.BodyHandlers.discarding()).statusCode());
     }
 
     @Test

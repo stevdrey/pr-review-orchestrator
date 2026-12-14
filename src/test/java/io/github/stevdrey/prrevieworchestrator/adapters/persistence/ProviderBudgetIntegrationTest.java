@@ -11,12 +11,12 @@ import java.util.ArrayList;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -147,7 +147,9 @@ class ProviderBudgetIntegrationTest {
         long global = samePr ? 1000 : 70;
         limits(global, global, 1000, 1000, samePr ? 70 : 1000);
         var start = new CyclicBarrier(10);
-        var effects = new AtomicInteger();
+        var decisions = new CountDownLatch(10);
+        var release = new CountDownLatch(1);
+        var effects = ConcurrentHashMap.<UUID>newKeySet();
         var work = new ArrayList<Future<Boolean>>();
         try (var workers = Executors.newFixedThreadPool(10)) {
             for (int index = 0; index < 10; index++) {
@@ -158,20 +160,43 @@ class ProviderBudgetIntegrationTest {
                     start.await(10, TimeUnit.SECONDS);
                     try {
                         return calls.dispatch(attempt, () -> {
-                            effects.incrementAndGet();
+                            assertTrue(effects.add(attempt.invocationId()));
+                            decisions.countDown();
+                            try {
+                                assertTrue(release.await(20, TimeUnit.SECONDS), "Timed out awaiting settlement");
+                            } catch (InterruptedException interrupted) {
+                                Thread.currentThread().interrupt();
+                                throw new AssertionError(interrupted);
+                            }
                             return report(Outcome.SUCCEEDED, Reason.COMPLETED, 4L, tokens - 4, cost);
                         }).isPresent();
                     } catch (Failure failure) {
                         assertEquals(limit, failure.code());
+                        decisions.countDown();
                         return false;
                     }
                 }));
+            }
+            try {
+                assertTrue(decisions.await(15, TimeUnit.SECONDS), "Expected ten admission decisions before settlement");
+                assertEquals(2, effects.size());
+                assertEquals(effects, Set.copyOf(jdbc.queryForList(
+                        "SELECT invocation_id FROM provider_usage_attempts WHERE outcome IS NULL", UUID.class)));
+                assertEquals(0, count("provider_usage_reports"));
+                assertBudgetRaceTotals(limit, tokens, cost);
+            } finally {
+                release.countDown();
             }
             int admitted = 0;
             for (var future : work) if (future.get(15, TimeUnit.SECONDS)) admitted++;
             assertEquals(2, admitted);
         }
-        assertEquals(2, effects.get());
+        assertEquals(2, effects.size());
+        assertEquals(2, count("provider_usage_reports"));
+        assertBudgetRaceTotals(limit, tokens, cost);
+    }
+
+    private void assertBudgetRaceTotals(Failure.Code limit, long tokens, long cost) {
         assertEquals(2, count("provider_usage_attempts"));
         assertEquals(2 * cost, total("charged_usd_micros"));
         assertEquals(2 * tokens, total("charged_tokens"));
