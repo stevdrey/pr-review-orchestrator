@@ -50,6 +50,8 @@ Issue #36 adds [tested CI repair proposals](development/ci-repair.md) for an ope
 
 Issue #37 adds [auto-fix abuse and concurrency tests](architecture/testing-strategy.md#auto-fix-abuse-cases-and-loop-termination), restricts the verifier recipe environment and provides a [human handoff report](development/ci-repair.md#human-handoff) for local CI repair attempts.
 
+Issue #71 requires a [patched Java 27 runtime](security/java-runtime.md) for Gradle, the packaged service and operator commands. CI pins the Zulu build and verifies PostgreSQL test execution.
+
 | Phase | Priority | Outcome | Exit condition |
 | --- | --- | --- | --- |
 | [EPIC 1](https://github.com/stevdrey/pr-review-orchestrator/issues/1) — Foundations & GitHub App | P0 | Java 27 / Spring Boot skeleton, Postgres/Flyway, verified GitHub webhooks, durable event inbox | Replay and unauthorized events do not cause duplicate/unauthorized actions |

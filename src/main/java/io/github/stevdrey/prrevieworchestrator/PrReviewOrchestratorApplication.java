@@ -9,6 +9,7 @@ import org.springframework.boot.autoconfigure.SpringBootApplication;
 @SpringBootApplication
 public class PrReviewOrchestratorApplication {
     public static void main(String[] args) {
+        requirePatchedJava(Runtime.version());
         if (args.length > 0 && ("propose-fix".equals(args[0]) || "propose-ci-fix".equals(args[0]))) {
             System.exit(FixWorkerCommand.run(Arrays.copyOfRange(args, 1, args.length), "propose-ci-fix".equals(args[0])));
             return;
@@ -18,5 +19,14 @@ public class PrReviewOrchestratorApplication {
             return;
         }
         SpringApplication.run(PrReviewOrchestratorApplication.class, args);
+    }
+
+    // Packaged services and operator commands can start without Gradle.
+    static void requirePatchedJava(Runtime.Version version) {
+        var minimum = Runtime.Version.parse("27.0.1.1+4");
+        if (version.feature() != 27 || version.pre().isPresent() || version.compareToIgnoreOptional(minimum) < 0) {
+            throw new IllegalStateException("CVE-2026-114938 requires stable Java 27 >= " + minimum
+                    + ". Current runtime is " + version);
+        }
     }
 }

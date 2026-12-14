@@ -4,7 +4,7 @@ Implements the database foundation for [issue #10](https://github.com/stevdrey/p
 
 ## Start locally
 
-Requirements: JDK 27, Docker Engine accessible to your user, and Docker Compose v2 or later. POSIX shell commands from the repository root:
+Requirements: a [verified Java 27 JDK](../security/java-runtime.md), Docker Engine accessible to your user, and Docker Compose v2 or later. POSIX shell commands from the repository root:
 
 ```sh
 cp .env.example .env

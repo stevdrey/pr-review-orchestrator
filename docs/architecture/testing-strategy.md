@@ -102,7 +102,7 @@ The repair tests run the application and PostgreSQL with a restricted operator l
 
 ## Delivery controls
 
-CI validates Compose configuration and runs the Gradle build with PostgreSQL integration tests on Java 27. Dependency and security scans and the remaining contract, unit and integration cases above remain planned. Document exact checks and results; avoid false claims of current coverage.
+CI [checks the Java 27 runtime](../security/java-runtime.md), validates Compose configuration and runs the Gradle build with the build cache disabled. The job checks the JUnit report for passing `DatabaseIntegrationTest` cases against disposable PostgreSQL. `JavaRuntimeTest` verifies the running test JVM and exercises version boundaries. Dependency and security scans and the remaining contract, unit and integration cases above remain planned.
 
 ## Durable dispatch infrastructure (issue #13)
 
