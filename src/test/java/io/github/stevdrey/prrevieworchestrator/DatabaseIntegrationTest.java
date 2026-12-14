@@ -563,6 +563,8 @@ class DatabaseIntegrationTest {
                 environment.put("DB_URL", POSTGRES.getJdbcUrl());
                 environment.put("DB_USER", "issue36_operator");
                 environment.put("DB_PASSWORD", "fix-worker-fixture-only");
+                environment.put("GITHUB_TOKEN", "synthetic-github-canary");
+                environment.put("OPENAI_API_KEY", "synthetic-provider-canary");
                 environment.put("SPRING_APPLICATION_JSON", ciCanaryConfiguration(pr, permit, proposer, verifier,
                         scenario.getKey()));
                 long started = System.nanoTime();

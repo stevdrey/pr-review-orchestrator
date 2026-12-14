@@ -39,6 +39,9 @@ final class SandboxGitHub implements AutoCloseable {
     private volatile Map<String, String> trees = Map.of();
     private volatile List<Map<String, Object>> workflowRuns = List.of();
     private final AtomicInteger actionReads = new AtomicInteger();
+    private final AtomicInteger revocations = new AtomicInteger();
+    private final List<JsonNode> requestedPermissions = new CopyOnWriteArrayList<>();
+    private volatile boolean grantActionsWrite;
     private final AtomicInteger pullReadFailures = new AtomicInteger();
     private final AtomicInteger reviewReads = new AtomicInteger();
     private volatile ReviewReads evidence;
@@ -84,6 +87,12 @@ final class SandboxGitHub implements AutoCloseable {
     }
 
     int actionReads() { return actionReads.get(); }
+
+    int revocations() { return revocations.get(); }
+
+    List<JsonNode> requestedPermissions() { return List.copyOf(requestedPermissions); }
+
+    void grantActionsWrite() { grantActionsWrite = true; }
 
     void failNextPullReads(int count) {
         pullReadFailures.set(count);
@@ -165,10 +174,14 @@ final class SandboxGitHub implements AutoCloseable {
                     reject(exchange, route);
                     return;
                 }
+                requestedPermissions.add(permissions);
+                var granted = grantActionsWrite && permissions.has("actions")
+                        ? json.valueToTree(Map.of("metadata", "read", "actions", "write")) : permissions;
                 send(exchange, 201, Map.of("token", APP_TOKEN, "expires_at", tokenExpiry.toString(),
                         "repositories", List.of(Map.of("id", 1001, "full_name", REPOSITORY)),
-                        "permissions", permissions));
+                        "permissions", granted));
             } else if (route.equals("DELETE /installation/token") && app) {
+                revocations.incrementAndGet();
                 exchange.sendResponseHeaders(204, -1);
             } else {
                 reject(exchange, route);

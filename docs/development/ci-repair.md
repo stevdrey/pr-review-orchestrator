@@ -64,6 +64,8 @@ Install [the verifier](../../ops/ci-repair/verify_ci_fix.py) in the verifier ima
 
 The verifier accepts regular files and directories in a bounded uncompressed tar. The patch format supports UTF-8 Git diffs for existing nonexecutable files with normal newline-terminated hunks. Binary diffs, file additions, removals, renames, permission changes and paths outside the approved list are rejected. For an eligible working-tree edit, `git diff --no-ext-diff --no-textconv -- path/to/file` emits the expected format for the proposer.
 
+The verifier starts the recipe with only `PATH=/usr/local/bin:/usr/bin:/bin`, `HOME=/workspace` and `TMPDIR=/tmp`. Rebuild the verifier image, qualify the recipe with this environment and pin the new image ID before rollout. Keep credentials out of the image, source and workspace. Environment filtering cannot protect secrets embedded in those inputs.
+
 ## Results and recovery
 
 - `PROPOSED` means the baseline reproduced and the candidate passed under the same approved recipe. The command writes a mode 0600 patch to a new path. PostgreSQL stores the original archive digest, patch digest, image IDs, workflow and observation, diagnostic fingerprint and approved path-list digest. Record the trusted configuration with the run to reproduce it.
@@ -74,6 +76,20 @@ The verifier accepts regular files and directories in a bounded uncompressed tar
 - The single database slot covers all three stages. Each container has its own execution timeout, for a combined allowance of 180 seconds by default or 360 seconds at maximum configuration. Probe, create, cleanup and database time are additional. An early stop skips subsequent stages. Follow [worker recovery](fix-worker.md#budgets-kill-switch-and-recovery) if cleanup cannot be established.
 
 Disable `ci-repair.enabled` or remove the worker permit to stop launches. Retain V36 and the audit rows during rollback. Production images, live GitHub operation with this command, Codex, Claude Code and hosted provider integrations require separate qualification. The supported execution path is local and offline.
+
+## Human handoff
+
+The local command returns the outcome to the initiating operator. For [issue #37](https://github.com/stevdrey/pr-review-orchestrator/issues/37), an audit administrator can run [ci-repair-handoff.sql](ci-repair-handoff.sql) to trace each admitted repair to its operator, PR, head, observation and result. Keep the operator on function-only grants. The query reads existing records and includes historical outcomes. Match the attempt ID and check current PR state before acting.
+
+| Human action | Next step |
+| --- | --- |
+| `CHECK_WORKER` | Confirm the worker is running. Investigate lost launchers under the recovery procedure. |
+| `VERIFY_CLEANUP` | Keep the global slot held until an administrator verifies removal and [recovers the attempt](fix-worker.md#budgets-kill-switch-and-recovery). |
+| `REVIEW_PAUSE` | Follow `pause_id` to the no-progress transition. Compare the failed repairs and require a human decision before resuming. |
+| `INVESTIGATE` | Inspect the reason, current CI, authority and approved scope. No patch is available for release. A recovered slot still leaves its SHA spent. |
+| `REVIEW_PATCH` | Verify the artifact digest, current head, scope and test evidence independently. Applying, pushing and merging require separate authorization. |
+
+Pre-admission denials create no worker attempt. This handoff uses the local command and the audit history. It sends no GitHub message and records no human acknowledgment. See the [abuse-case evidence](../architecture/testing-strategy.md#auto-fix-abuse-cases-and-loop-termination).
 
 ## Rootless runtime qualification
 

@@ -48,6 +48,10 @@ val reviewObservabilityDashboard = layout.projectDirectory.file("docs/developmen
 
 tasks.withType<Test> {
     useJUnitPlatform()
+    inputs.file(layout.projectDirectory.file("ops/ci-repair/verify_ci_fix.py"))
+        .withPathSensitivity(PathSensitivity.RELATIVE)
+    inputs.file(layout.projectDirectory.file("docs/development/ci-repair-handoff.sql"))
+        .withPathSensitivity(PathSensitivity.RELATIVE)
     inputs.file(layout.projectDirectory.file("docs/development/recover-preparing-publication.sql"))
         .withPathSensitivity(PathSensitivity.RELATIVE)
     inputs.file(layout.projectDirectory.file("docs/development/recover-rejected-advance.sql"))

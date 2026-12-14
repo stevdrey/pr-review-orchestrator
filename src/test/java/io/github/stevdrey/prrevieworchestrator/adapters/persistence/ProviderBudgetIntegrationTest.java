@@ -12,6 +12,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
@@ -133,38 +134,49 @@ class ProviderBudgetIntegrationTest {
         });
     }
 
-    @Test void globalRaceSharesATokenAndMoneyCapAcrossProvidersAndInstallations() throws Exception {
-        limits(30, 70, 100, 100, 100);
-        var start = new CountDownLatch(1);
+    @ParameterizedTest
+    @CsvSource({
+            "GLOBAL_LIMIT, 10, 35",
+            "GLOBAL_LIMIT, 35, 10",
+            "PR_LIMIT, 10, 35",
+            "PR_LIMIT, 35, 10"
+    })
+    void concurrentCallsRespectEachBudgetDimensionAcrossInstallations(Failure.Code limit, long tokens, long cost)
+            throws Exception {
+        boolean samePr = limit == PR_LIMIT;
+        long global = samePr ? 1000 : 70;
+        limits(global, global, 1000, 1000, samePr ? 70 : 1000);
+        var start = new CyclicBarrier(10);
         var effects = new AtomicInteger();
         var work = new ArrayList<Future<Boolean>>();
         try (var workers = Executors.newFixedThreadPool(10)) {
             for (int index = 0; index < 10; index++) {
-                var scope = index % 2 == 0 ? FIRST : OTHER_INSTALLATION;
-                var attempt = attempt(scope, index + 1, "model-" + index, 10, 35);
+                var scope = index % 2 == 0 ? FIRST : (samePr ? REINSTALLED : OTHER_INSTALLATION);
+                var attempt = attempt(scope, samePr ? 7 : index + 1, "model-" + index, tokens, cost);
                 work.add(workers.submit(() -> {
                     var calls = new MeteredProviderCalls(budget());
-                    start.await();
+                    start.await(10, TimeUnit.SECONDS);
                     try {
                         return calls.dispatch(attempt, () -> {
                             effects.incrementAndGet();
-                            return report(Outcome.SUCCEEDED, Reason.COMPLETED, 4L, 6L, 35L);
+                            return report(Outcome.SUCCEEDED, Reason.COMPLETED, 4L, tokens - 4, cost);
                         }).isPresent();
                     } catch (Failure failure) {
-                        assertEquals(GLOBAL_LIMIT, failure.code());
+                        assertEquals(limit, failure.code());
                         return false;
                     }
                 }));
             }
             int admitted = 0;
-            start.countDown();
             for (var future : work) if (future.get(15, TimeUnit.SECONDS)) admitted++;
             assertEquals(2, admitted);
         }
         assertEquals(2, effects.get());
         assertEquals(2, count("provider_usage_attempts"));
-        assertEquals(70L, total("charged_usd_micros"));
-        assertEquals(20L, total("charged_tokens"));
+        assertEquals(2 * cost, total("charged_usd_micros"));
+        assertEquals(2 * tokens, total("charged_tokens"));
+        assertEquals(8, jdbc.queryForObject("SELECT count(*) FROM provider_budget_denials WHERE reason = ?",
+                Integer.class, limit.name()));
     }
 
     @Test void concurrentDuplicateAndRollbackOfCallerTransactionCannotRedrive() throws Exception {

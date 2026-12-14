@@ -67,6 +67,33 @@ Use an operator-approved disposable GitHub repository and PR with synthetic sour
 
 Once those prerequisites are available, record the sandbox PR URL, delivery IDs and correlation IDs, original and fixed commit SHAs, review request and completion IDs with the provider-confirmed SHAs, finding and disposition IDs, required-check run URLs, and the final author comment URL. Replay a delivery and a request at the same head and compare effect counts. Demonstrate CI, budget, iteration and no-progress stops within the sandbox's approved cap. Verify that the PR is still open and that no orchestrator approval or merge appears in the timeline. Keep credentials and raw payloads out of the evidence record.
 
+## Auto-fix abuse cases and loop termination
+
+[Issue #37](https://github.com/stevdrey/pr-review-orchestrator/issues/37) exercises the local [CI repair command](../development/ci-repair.md), the GitHub read boundary and the independent limits for automated reviews and metered calls. Start with Java 27, Docker, Git, Python 3.12+ and a populated Gradle cache.
+
+```sh
+./gradlew --offline test --tests '*AutoFixAbuseIntegrationTest' \
+  --tests '*FeedbackLoopSandboxIntegrationTest.ciRepair*' \
+  --tests '*ProviderBudgetIntegrationTest' --tests '*ReviewRequestIntegrationTest' \
+  --tests '*ProposeCiFixTest' --tests '*PodmanFixWorkerProtocolTest'
+python3 -B -m unittest discover -s ops/ci-repair
+```
+
+The 2026-12-13 local run on the issue branch based on `6c565431d0f0d0e727ab4330eeef23d8fd3b4e42` passed all 79 focused Java tests in 41 seconds and all four Python tests.
+
+`./gradlew --offline clean build` succeeded in 5 minutes 55 seconds with 893 passes, zero failures or errors and four opt-in skips. Those skips cover the three `PodmanFixWorkerTest` cases and `packagedCiRepairRunsTwoImagesAndSettlesItsSlot`. HikariCP logged a refused local PostgreSQL connection and pool shutdown timeouts during JVM teardown. The JUnit reports showed no test errors.
+
+| Boundary | Evidence |
+| --- | --- |
+| Signed CI event and GitHub reads | A replayed delivery and hostile workflow metadata produced one failed CI observation. The loopback server saw two workflow reads, no log download and no comments. The reader requested only PR and Actions read scopes plus metadata. An Actions write grant caused zero workflow reads and both token revocation requests. |
+| Logs and credentials | A synthetic recipe received none of three credential variables. It wrote a forged pass marker and a fake bearer token to its diagnostic streams and exited 1. Only `CI_FAILED` reached stdout. Stderr was empty. |
+| Proposed actions | Four instructions appended to a valid diff stopped at `OUT_OF_SCOPE` before patched verification. Revoking the database operator during verification produced `STALE`. No patch, patch digest, review request, command or metered attempt was released in those cases. |
+| Worker concurrency and handoff | A blocked verifier excluded both a replay and another PR. Uncertain cleanup retained the database slot. After a failed candidate, two concurrent requests at the next SHA produced one pause and one rejection. The [audit report](../development/ci-repair-handoff.sql) linked the attempt to one pause event. Another head change left the PR paused. |
+| Automatic review limits | Two distinct requests competed for the sixth lifetime reservation. Exactly six reservations persisted and the PR entered `ITERATION_LIMIT`. In a separate sandbox race, two installations requested four units each against a shared six-unit cap. One reservation persisted. |
+| Provider budgets | Four races of ten workers tested token and USD limits independently for one PR across installations and globally across PRs. Each race admitted two effects of 35 units in the constrained dimension, recorded eight denials and charged exactly the cap of 70 tokens or 70 USD millionths. |
+
+The repair tests run the application and PostgreSQL with a restricted operator login and simulated container stages. Separate protocol tests run the shipped Python verifier on synthetic files. The worker requires operator approval for each new head and has one active slot per database. There is no autonomous repair scheduler or cumulative global repair count. Provider budget races use synthetic reports. The offline worker makes no paid calls. Live GitHub token invalidation, billing attribution, hosted Codex or Claude execution, production images and [rootless host qualification](../development/ci-repair.md#rootless-runtime-qualification) remain outside this evidence.
+
 ## Delivery controls
 
 CI validates Compose configuration and runs the Gradle build with PostgreSQL integration tests on Java 27. Dependency and security scans and the remaining contract, unit and integration cases above remain planned. Document exact checks and results; avoid false claims of current coverage.

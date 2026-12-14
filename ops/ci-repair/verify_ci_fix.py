@@ -2,7 +2,6 @@
 """Fixed entry point for a reviewed CI repair verification image."""
 
 import io
-import os
 from pathlib import Path
 import struct
 import subprocess
@@ -77,7 +76,9 @@ def main():
         apply_patch(workspace, patch)
     outcome = subprocess.run(
         [REPRODUCTION], cwd=workspace, stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=os.environ.copy(), check=False,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        env={"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": str(WORKSPACE), "TMPDIR": "/tmp"},
+        check=False,
     ).returncode
     if outcome not in (0, 1):
         return 2
