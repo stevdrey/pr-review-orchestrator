@@ -16,6 +16,33 @@ java {
     toolchain { languageVersion = JavaLanguageVersion.of(27) }
 }
 
+// A Java 27 toolchain alone can select an unpatched installation from the Gradle cache.
+val verifyJavaRuntime = tasks.register("verifyJavaRuntime") {
+    group = "verification"
+    description = "Check the Gradle JVM and the compiler, test and run toolchains for CVE-2026-114938."
+    val toolchains = tasks.withType<JavaCompile>().associate { it.name to it.javaCompiler.get().metadata } +
+        tasks.withType<Test>().associate { it.name to it.javaLauncher.get().metadata } +
+        tasks.withType<JavaExec>().associate { it.name to it.javaLauncher.get().metadata }
+    doLast {
+        val version = Runtime.version()
+        val minimum = Runtime.Version.parse("27.0.1.1+4")
+        logger.lifecycle("Gradle JVM: ${System.getProperty("java.vendor")} $version (${System.getProperty("os.arch")})")
+        check(version.feature() == 27 && version.pre().isEmpty && version.compareToIgnoreOptional(minimum) >= 0) {
+            "CVE-2026-114938 requires a stable Java 27 JDK >= $minimum. Check JAVA_HOME and org.gradle.java.home."
+        }
+        val home = File(System.getProperty("java.home")).canonicalFile
+        toolchains.forEach { (task, jdk) ->
+            logger.lifecycle("$task JDK: ${jdk.vendor} ${jdk.javaRuntimeVersion}")
+            check(jdk.installationPath.asFile.canonicalFile == home && jdk.javaRuntimeVersion == version.toString()) {
+                "$task must use the verified Gradle JDK. Check your Gradle Java installations."
+            }
+        }
+    }
+}
+
+tasks.withType<JavaCompile>().configureEach { dependsOn(verifyJavaRuntime) }
+tasks.withType<JavaExec>().configureEach { dependsOn(verifyJavaRuntime) }
+
 repositories { mavenCentral() }
 
 dependencyLocking { lockAllConfigurations() }
@@ -47,6 +74,7 @@ val decisionsSpikeCapture = layout.projectDirectory.file("docs/spikes/evidence/i
 val reviewObservabilityDashboard = layout.projectDirectory.file("docs/development/review-observability-dashboard.sql")
 
 tasks.withType<Test> {
+    dependsOn(verifyJavaRuntime)
     useJUnitPlatform()
     inputs.file(layout.projectDirectory.file("ops/ci-repair/verify_ci_fix.py"))
         .withPathSensitivity(PathSensitivity.RELATIVE)

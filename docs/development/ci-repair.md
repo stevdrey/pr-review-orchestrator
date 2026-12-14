@@ -93,7 +93,7 @@ Pre-admission denials create no worker attempt. This handoff uses the local comm
 
 ## Rootless runtime qualification
 
-Run on a [qualified worker host](fix-worker.md#provisioning) with Java 27, rootless Podman and a disposable Docker PostgreSQL service for Testcontainers. Preload an approved local fixture base with `/usr/bin/python3` (3.12+), `/usr/bin/git`, a POSIX shell and standard utilities. Set `FIXTURE_BASE` to its local image ID or reference. Stage only the synthetic files and the shipped verifier as image build context.
+Run on a [qualified worker host](fix-worker.md#provisioning) with a [verified Java 27 JDK](../security/java-runtime.md), rootless Podman and a disposable Docker PostgreSQL service for Testcontainers. Preload an approved local fixture base with `/usr/bin/python3` (3.12+), `/usr/bin/git`, a POSIX shell and standard utilities. Set `FIXTURE_BASE` to its local image ID or reference. Stage only the synthetic files and the shipped verifier as image build context.
 
 ```sh
 fixture_context=$(mktemp -d)
