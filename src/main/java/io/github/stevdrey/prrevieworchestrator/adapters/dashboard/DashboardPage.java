@@ -21,7 +21,7 @@ final class DashboardPage {
         var alerts = page.alerts().stream().map(this::alert).collect(Collectors.joining());
         String base = link(selected);
         String refresh = base + (before == null ? "" : "&amp;before=" + before);
-        return """
+        return String.format(Locale.ENGLISH, """
                 <!doctype html>
                 <html lang="en"><head><meta charset="utf-8">
                 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -51,7 +51,7 @@ final class DashboardPage {
                 <footer>PR costs cover all heads today in UTC. A dash means no measured cost is available.
                 Only metered attempts are included. Native Codex billing is unverified.</footer>
                 </main></div></body></html>
-                """.formatted(nonce, css, refresh, navigation(page), selected.repositoryId(), selected.installationId(),
+                """, nonce, css, refresh, navigation(page), selected.repositoryId(), selected.installationId(),
                 TIME.format(page.observedAt()), usd(usage.measuredMicros()), usd(usage.chargedMicros()),
                 usage.chargedTokens().toBigIntegerExact(), usage.unresolved(), page.alertCount(),
                 page.alertCount() > page.alerts().size() ? "<small>Latest 10</small>" : "",
@@ -86,13 +86,13 @@ final class DashboardPage {
     }
 
     private String review(Review pr) {
-        return """
+        return String.format(Locale.ENGLISH, """
                 <article><div class="title"><strong>#%d</strong>%s%s%s</div>
                 <div class="sha">Head <code>%s</code></div>
-                <div class="facts"><span>Cycles on SHA <b>%d</b></span><span>Measured USD <b>%s</b></span>
+                <div class="facts"><span>Requests on SHA <b>%d</b></span><span>Measured USD <b>%s</b></span>
                 <span>Budget used · USD <b>%s</b></span></div>%s</article>
-                """.formatted(pr.number(), badge("", pr.state()), badge("CI · ", pr.ci()),
-                pr.intervention() == null ? "" : badge("", pr.intervention()), escape(pr.head()), pr.cycles(),
+                """, pr.number(), badge("", pr.state()), badge("CI · ", pr.ci()),
+                pr.intervention() == null ? "" : badge("", pr.intervention()), escape(pr.head()), pr.requests(),
                 usd(pr.usage().measuredMicros()), usd(pr.usage().chargedMicros()), findings(pr));
     }
 
@@ -104,13 +104,13 @@ final class DashboardPage {
             if ("REVIEW".equals(group.kind()) || "ISSUE_COMMENT".equals(group.kind())) general += group.count();
             else inline += group.count();
             if ("OPEN".equals(group.status()) || "ACKNOWLEDGED".equals(group.status())) pending += group.count();
-            rows.append("<li>%d × %s · %s · %s</li>".formatted(group.count(), escape(group.kind()),
+            rows.append(String.format(Locale.ENGLISH, "<li>%d × %s · %s · %s</li>", group.count(), escape(group.kind()),
                     escape(group.severity()), escape(group.status())));
         }
-        return """
+        return String.format(Locale.ENGLISH, """
                 <details><summary>Findings &nbsp; %d inline · %d general · %d pending</summary>
                 <ul>%s</ul><small>Includes retained findings from previous heads.</small></details>
-                """.formatted(inline, general, pending, rows);
+                """, inline, general, pending, rows);
     }
 
     private String alert(Alert alert) {

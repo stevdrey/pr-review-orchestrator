@@ -11,6 +11,7 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Base64;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.AfterAll;
@@ -108,6 +109,12 @@ class DashboardIntegrationTest {
                     CASE WHEN installation_id = 101 AND repository_id = 1001 THEN 'PR_LIMIT' ELSE 'GLOBAL_LIMIT' END,
                     installation_id, repository_id, pr_number, head_sha, now() FROM pr_review_states
                 """);
+        jdbc.update("""
+                INSERT INTO review_requests (id, request_key, installation_id, repository_id, pr_number, head_sha,
+                    stage, provider, actor_id, iteration, head_epoch)
+                SELECT gen_random_uuid(), '101/1001/38/' || ? || '/BASELINE/codex' || CASE WHEN n = 0 THEN '' ELSE '/' || n END,
+                    101, 1001, 38, ?, 'BASELINE', 'codex', 17, n + 1, n FROM generate_series(0, 1) n
+                """, HEAD, HEAD);
         attempt(101, 1001, 38, 7, false, 0);
         attempt(101, 1001, 38, 20, true, 0);
         attempt(101, 1001, 39, 100, false, 0);
@@ -120,7 +127,7 @@ class DashboardIntegrationTest {
         assertThat(result.headers().firstValue("Cache-Control")).hasValue("private, no-store");
         assertThat(result.headers().firstValue("Content-Security-Policy").orElseThrow())
                 .contains("default-src 'none'", "frame-ancestors 'none'");
-        assertThat(result.body()).contains(HEAD, "ACTION_REQUIRED", "CI · FAILED", "Cycles on SHA <b>1",
+        assertThat(result.body()).contains(HEAD, "ACTION_REQUIRED", "CI · FAILED", "Requests on SHA <b>2",
                 "1 inline · 1 general · 2 pending", "REVIEW_THREAD · HIGH · OPEN", "ISSUE_COMMENT · UNKNOWN · OPEN",
                 "PR_LIMIT", "0.000107", "0.000127", "0.000007", "0.000027", "Tokens charged<b>127",
                 "Unsettled attempts<b>1")
@@ -130,7 +137,44 @@ class DashboardIntegrationTest {
                 WHERE installation_id = 101 AND repository_id = 1001
                 """);
         assertThat(get("", AUTH).body()).contains("c".repeat(64), "WAITING_FOR_REVIEW", "CI · UNKNOWN",
-                "Cycles on SHA <b>0", "0.000027", "2 pending").doesNotContain("ACTION_REQUIRED", "CI · FAILED");
+                "Requests on SHA <b>0", "0.000027", "2 pending").doesNotContain("ACTION_REQUIRED", "CI · FAILED");
+    }
+
+    @Test
+    void reportsAnAccountingHoldRaisedElsewhereWithoutItsSource() throws Exception {
+        assertThat(get("", AUTH).body()).contains("No alerts for this repository.");
+        attempt(202, 1001, 38, 9000, false, 0);
+        overage(202);
+        assertThat(get("", AUTH).body()).contains("ACCOUNTING_HOLD", "DATABASE_WIDE", "Alerts <span class=\"count\">1<")
+                .doesNotContain("VERIFIED_BOUND_EXCEEDED", OTHER, ">202<", "Installation 202", "b".repeat(40));
+        attempt(101, 1001, 38, 7, false, 0);
+        overage(101);
+        assertThat(get("", AUTH).body()).contains("VERIFIED_BOUND_EXCEEDED", "Alerts <span class=\"count\">1<")
+                .doesNotContain("DATABASE_WIDE");
+    }
+
+    private void overage(long installation) {
+        jdbc.update("""
+                INSERT INTO provider_usage_reports (invocation_id, ordinal, report_id, outcome, reason,
+                    input_tokens, output_tokens, usd_micros, exceeds_bound)
+                SELECT invocation_id, ordinal, gen_random_uuid(), 'SUCCEEDED', 'COMPLETED',
+                    input_tokens, output_tokens, usd_micros, true
+                FROM provider_usage_attempts WHERE installation_id = ?
+                """, installation);
+    }
+
+    @Test
+    void formatsNumbersIndependentlyOfTheServerLocale() throws Exception {
+        attempt(101, 1001, 38, 127000, false, 0);
+        var original = Locale.getDefault();
+        try {
+            for (String tag : new String[]{"de-DE", "ar-EG"}) {
+                Locale.setDefault(Locale.forLanguageTag(tag));
+                assertThat(get("", AUTH).body()).contains("Tokens charged<b>127,000<", "Repository 1001<", "#38<");
+            }
+        } finally {
+            Locale.setDefault(original);
+        }
     }
 
     @Test

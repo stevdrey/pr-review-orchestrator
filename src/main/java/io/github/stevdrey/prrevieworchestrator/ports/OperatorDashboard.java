@@ -14,7 +14,7 @@ public interface OperatorDashboard {
 
     record Usage(BigDecimal measuredMicros, BigDecimal chargedMicros, BigDecimal chargedTokens, long unresolved) {}
 
-    record Review(int number, String head, String state, String ci, String intervention, long cycles,
+    record Review(int number, String head, String state, String ci, String intervention, long requests,
             Usage usage, List<Findings> findings) {}
 
     record Findings(String kind, String severity, String status, long count) {}

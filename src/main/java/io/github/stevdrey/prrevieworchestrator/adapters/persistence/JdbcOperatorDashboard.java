@@ -76,14 +76,22 @@ public class JdbcOperatorDashboard implements OperatorDashboard {
         var total = jdbc.queryForObject(USAGE, (rs, row) -> usage(rs),
                 selected.installationId(), selected.repositoryId(), day);
         var reviews = reviews(selected, day, before);
+        // An accounting hold blocks every pair. Report a hold raised elsewhere first, without its source.
         var alerts = jdbc.query("""
-                SELECT alert, reason, pr_number, head_sha, since, count(*) OVER () AS total
-                FROM operator_review_alerts WHERE installation_id = ? AND repository_id = ?
-                ORDER BY since DESC NULLS LAST, alert_key LIMIT 10
+                SELECT alert, reason, pr_number, head_sha, since, count(*) OVER () AS total FROM (
+                    SELECT alert, reason, pr_number, head_sha, since, alert_key, false AS elsewhere
+                    FROM operator_review_alerts WHERE installation_id = ? AND repository_id = ?
+                    UNION ALL
+                    SELECT 'ACCOUNTING_HOLD', 'DATABASE_WIDE', NULL, NULL, NULL, NULL, true
+                    FROM operator_review_alerts WHERE alert = 'ACCOUNTING_HOLD'
+                    HAVING bool_and((installation_id, repository_id) <> (?, ?))
+                ) scoped
+                ORDER BY elsewhere DESC, since DESC NULLS LAST, alert_key LIMIT 10
                 """, (rs, row) -> new AlertRow(new Alert(rs.getString("alert"), rs.getString("reason"),
                 rs.getObject("pr_number", Integer.class), rs.getString("head_sha"),
                 rs.getTimestamp("since") == null ? null : rs.getTimestamp("since").toInstant()),
-                rs.getLong("total")), selected.installationId(), selected.repositoryId());
+                rs.getLong("total")), selected.installationId(), selected.repositoryId(),
+                selected.installationId(), selected.repositoryId());
 
         // A lock wait or a long query can outlive any grant shown in the navigation.
         var end = jdbc.queryForObject("SELECT clock_timestamp()", java.sql.Timestamp.class).toInstant();
@@ -100,8 +108,8 @@ public class JdbcOperatorDashboard implements OperatorDashboard {
     private List<Review> reviews(RepositoryScope scope, LocalDate day, Integer before) {
         return jdbc.query("""
                 SELECT s.pr_number, s.head_sha, s.state, s.ci_status, s.intervention, u.*,
-                    (SELECT count(*) FROM review_cycles c WHERE (c.installation_id, c.repository_id,
-                        c.pr_number, c.head_sha) = (s.installation_id, s.repository_id, s.pr_number, s.head_sha)) AS cycles
+                    (SELECT count(*) FROM review_requests r WHERE (r.installation_id, r.repository_id,
+                        r.pr_number, r.head_sha) = (s.installation_id, s.repository_id, s.pr_number, s.head_sha)) AS requests
                 FROM pr_review_states s CROSS JOIN LATERAL (
                 """ + USAGE + """
                     AND pr_number = s.pr_number
@@ -117,7 +125,7 @@ public class JdbcOperatorDashboard implements OperatorDashboard {
                                     GROUP BY source_kind, severity, status ORDER BY source_kind, severity, status
                                     """, (f, n) -> new Findings(f.getString(1), f.getString(2), f.getString(3), f.getLong(4)));
                     return new Review(number, head, rs.getString("state"), rs.getString("ci_status"),
-                            rs.getString("intervention"), rs.getLong("cycles"), usage(rs), groups);
+                            rs.getString("intervention"), rs.getLong("requests"), usage(rs), groups);
                 }, scope.installationId(), scope.repositoryId(), day, scope.installationId(), scope.repositoryId(),
                 before, before, PAGE_SIZE + 1);
     }
