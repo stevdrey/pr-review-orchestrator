@@ -41,18 +41,9 @@ jobs:
       - name: Build and test PostgreSQL migrations and offline Decisions replay
         run: ./gradlew --no-daemon --no-build-cache -Dorg.gradle.java.home="$JAVA_HOME" build
       - name: Confirm PostgreSQL integration tests ran
-        run: |
-          python3 - <<'PY'
-          from pathlib import Path
-          from xml.etree import ElementTree
-
-          report = Path("build/test-results/test/TEST-io.github.stevdrey.prrevieworchestrator.DatabaseIntegrationTest.xml")
-          suite = ElementTree.parse(report).getroot()
-          passed = int(suite.attrib["tests"]) - int(suite.attrib["skipped"])
-          if passed <= 0 or int(suite.attrib["errors"]) or int(suite.attrib["failures"]):
-              raise SystemExit("Missing passing PostgreSQL integration tests")
-          print(f"DatabaseIntegrationTest passed {passed} tests against disposable PostgreSQL")
-          PY
+        run: python3 -B ops/ci/verify_database.py
+      - name: Test report validation and packaged startup
+        run: python3 -B -m unittest discover -s ops/ci -v
       - name: Test spike tools offline
         run: python3 -B -m unittest discover -s docs/spikes/tests -p 'test_issue_*.py'
       - name: Test the offline CI repair verifier

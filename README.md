@@ -39,6 +39,8 @@ Install a stable Java 27 JDK **27.0.1.1+4 or later in the 27 line** and Docker w
 ```sh
 java --version
 "$JAVA_HOME/bin/java" --version
+# Stop if either launcher is unpatched. Check the Launcher JVM separately from the build JVM.
+./gradlew --version
 ./gradlew verifyJavaRuntime
 
 # Tests use a disposable PostgreSQL container; no .env or existing database is needed.

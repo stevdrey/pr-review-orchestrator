@@ -102,7 +102,11 @@ The repair tests run the application and PostgreSQL with a restricted operator l
 
 ## Delivery controls
 
-CI [checks the Java 27 runtime](../security/java-runtime.md), validates Compose configuration and runs the Gradle build with the build cache disabled. The job checks the JUnit report for passing `DatabaseIntegrationTest` cases against disposable PostgreSQL. `JavaRuntimeTest` verifies the running test JVM and exercises version boundaries. Dependency and security scans and the remaining contract, unit and integration cases above remain planned.
+CI [checks the Java 27 runtime](../security/java-runtime.md), validates Compose configuration and runs the Gradle build with the build cache disabled. `JavaRuntimeTest` verifies the running test JVM and exercises the same version boundaries as the Gradle check.
+
+After a full build, run `python3 -B ops/ci/verify_database.py` to check the Gradle JUnit XML for `DatabaseIntegrationTest` against disposable PostgreSQL. Every [mandatory test](../../ops/ci/database-required.txt) must be present and pass. Update the list when adding or renaming mandatory cases. Only the opt-in Podman case `packagedCiRepairRunsTwoImagesAndSettlesItsSlot(Path)` may be skipped. The verifier rejects missing or inconsistent reports, duplicate identities, failures and errors. Run `python3 -B -m unittest discover -s ops/ci -v` for synthetic report tests and packaged startup checks.
+
+Dependency and security scans and the remaining contract, unit and integration cases above remain planned. Document exact checks and results.
 
 ## Durable dispatch infrastructure (issue #13)
 
