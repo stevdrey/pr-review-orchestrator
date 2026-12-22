@@ -76,10 +76,12 @@ def post_callback(url, key, sub_id, message_id, payload):
 
     # Dial a validated address once and verify TLS against the original hostname.
     address = next((ip for ip in ips if ip.version == 4), ips[0])
-    connection = http.client.HTTPSConnection(host, timeout=5)
+    context = ssl.create_default_context()
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    connection = http.client.HTTPSConnection(host, timeout=5, context=context)
     try:
         with socket.create_connection((str(address), 443), timeout=5) as raw:
-            connection.sock = ssl.create_default_context().wrap_socket(raw, server_hostname=host)
+            connection.sock = context.wrap_socket(raw, server_hostname=host)
         connection.request("POST", path, body, headers)
         response = connection.getresponse()
         reply = response.read(4097) if payload.get("type") == "verification" else b""
