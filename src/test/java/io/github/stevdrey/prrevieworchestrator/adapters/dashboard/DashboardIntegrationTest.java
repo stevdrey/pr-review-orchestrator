@@ -1,6 +1,7 @@
 package io.github.stevdrey.prrevieworchestrator.adapters.dashboard;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.springframework.util.StringUtils.countOccurrencesOf;
 
 import io.github.stevdrey.prrevieworchestrator.PrReviewOrchestratorApplication;
 import io.github.stevdrey.prrevieworchestrator.domain.Sha256;
@@ -17,6 +18,8 @@ import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalServerPort;
@@ -67,7 +70,7 @@ class DashboardIntegrationTest {
 
     @BeforeEach
     void seed() {
-        jdbc.execute("TRUNCATE installations CASCADE");
+        jdbc.execute("TRUNCATE installations, inbox_events CASCADE");
         jdbc.update("INSERT INTO installations (installation_id, account_id) VALUES (101, 1), (202, 2)");
         jdbc.update("""
                 INSERT INTO installation_repositories (installation_id, repository_id, enabled)
@@ -153,11 +156,64 @@ class DashboardIntegrationTest {
                 .doesNotContain("DATABASE_WIDE");
     }
 
+    private enum HoldSource { LOCAL, EXTERNAL, BOTH }
+
+    @ParameterizedTest
+    @CsvSource({"9, LOCAL", "10, LOCAL", "9, EXTERNAL", "10, EXTERNAL", "9, BOTH", "10, BOTH"})
+    void prioritizesAccountingHoldsOverNewerDeadLetters(int newer, HoldSource source) throws Exception {
+        jdbc.update("""
+                INSERT INTO inbox_events (id, delivery_id, event_type, installation_id, repository_id,
+                    pr_number, payload_sha256, correlation_id, verified_at, received_at, status, processed_at)
+                SELECT gen_random_uuid(), gen_random_uuid()::text, 'pull_request', 101, 1001,
+                    500 + n, repeat('a',64), gen_random_uuid(), now() - interval '1 hour',
+                    now() - interval '1 hour', 'DEAD', now() - n * interval '1 minute'
+                FROM generate_series(1, ?) n
+                """, newer);
+
+        if (source != HoldSource.LOCAL) {
+            // Multiple external reports must reveal only one database-wide warning.
+            jdbc.update("""
+                    INSERT INTO installation_repositories (installation_id, repository_id, enabled)
+                    VALUES (202, 1002, true)
+                    """);
+            attempt(202, 1002, 777, 9000, false, 0);
+            attempt(202, 1002, 778, 9000, false, 0);
+            overage(202);
+        }
+        if (source != HoldSource.EXTERNAL) {
+            attempt(101, 1001, 38, 7, false, 0);
+            overage(101);
+        }
+
+        String body = get("", AUTH).body();
+        assertThat(body).contains("Alerts <span class=\"count\">" + (newer + 1) + "<")
+                .containsOnlyOnce("ACCOUNTING_HOLD")
+                .containsSubsequence("ACCOUNTING_HOLD", "POISON_EVENT", "#501", "#509")
+                .doesNotContain("#510", ">202<", ">1002<", "#777", "#778");
+        assertThat(countOccurrencesOf(body, "<div class=\"alert\">")).isEqualTo(10);
+        if (source == HoldSource.EXTERNAL) {
+            assertThat(body).containsOnlyOnce("DATABASE_WIDE").contains("Time unknown")
+                    .doesNotContain("VERIFIED_BOUND_EXCEEDED", "b".repeat(40), "01 Jan 2025");
+        } else {
+            assertThat(body).contains("VERIFIED_BOUND_EXCEEDED", "01 Jan 2025").doesNotContain("DATABASE_WIDE");
+        }
+        if (newer == 10) assertThat(body).contains("Showing 10 · Active holds first");
+
+        jdbc.update("""
+                UPDATE provider_budget_policy SET cleared_through_report = (SELECT max(report_sequence) FROM provider_usage_reports)
+                """);
+        String cleared = get("", AUTH).body();
+        assertThat(cleared).doesNotContain("ACCOUNTING_HOLD", "DATABASE_WIDE", "Active holds first")
+                .contains("Alerts <span class=\"count\">" + newer + "<")
+                .containsSubsequence("#501", "#502", "#" + (500 + newer));
+        assertThat(countOccurrencesOf(cleared, "POISON_EVENT")).isEqualTo(newer);
+    }
+
     private void overage(long installation) {
         jdbc.update("""
-                INSERT INTO provider_usage_reports (invocation_id, ordinal, report_id, outcome, reason,
+                INSERT INTO provider_usage_reports (invocation_id, ordinal, report_id, recorded_at, outcome, reason,
                     input_tokens, output_tokens, usd_micros, exceeds_bound)
-                SELECT invocation_id, ordinal, gen_random_uuid(), 'SUCCEEDED', 'COMPLETED',
+                SELECT invocation_id, ordinal, gen_random_uuid(), '2025-01-01 00:00:00+00', 'SUCCEEDED', 'COMPLETED',
                     input_tokens, output_tokens, usd_micros, true
                 FROM provider_usage_attempts WHERE installation_id = ?
                 """, installation);

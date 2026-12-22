@@ -76,17 +76,17 @@ public class JdbcOperatorDashboard implements OperatorDashboard {
         var total = jdbc.queryForObject(USAGE, (rs, row) -> usage(rs),
                 selected.installationId(), selected.repositoryId(), day);
         var reviews = reviews(selected, day, before);
-        // An accounting hold blocks every pair. Report a hold raised elsewhere first, without its source.
+        // Holds block every pair. Keep them ahead of newer alerts and hide external sources.
         var alerts = jdbc.query("""
                 SELECT alert, reason, pr_number, head_sha, since, count(*) OVER () AS total FROM (
-                    SELECT alert, reason, pr_number, head_sha, since, alert_key, false AS elsewhere
+                    SELECT alert, reason, pr_number, head_sha, since, alert_key
                     FROM operator_review_alerts WHERE installation_id = ? AND repository_id = ?
                     UNION ALL
-                    SELECT 'ACCOUNTING_HOLD', 'DATABASE_WIDE', NULL, NULL, NULL, NULL, true
+                    SELECT 'ACCOUNTING_HOLD', 'DATABASE_WIDE', NULL, NULL, NULL, NULL
                     FROM operator_review_alerts WHERE alert = 'ACCOUNTING_HOLD'
                     HAVING bool_and((installation_id, repository_id) <> (?, ?))
                 ) scoped
-                ORDER BY elsewhere DESC, since DESC NULLS LAST, alert_key LIMIT 10
+                ORDER BY (alert = 'ACCOUNTING_HOLD') DESC, since DESC NULLS LAST, alert_key LIMIT 10
                 """, (rs, row) -> new AlertRow(new Alert(rs.getString("alert"), rs.getString("reason"),
                 rs.getObject("pr_number", Integer.class), rs.getString("head_sha"),
                 rs.getTimestamp("since") == null ? null : rs.getTimestamp("since").toInstant()),

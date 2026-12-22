@@ -54,7 +54,7 @@ final class DashboardPage {
                 """, nonce, css, refresh, navigation(page), selected.repositoryId(), selected.installationId(),
                 TIME.format(page.observedAt()), usd(usage.measuredMicros()), usd(usage.chargedMicros()),
                 usage.chargedTokens().toBigIntegerExact(), usage.unresolved(), page.alertCount(),
-                page.alertCount() > page.alerts().size() ? "<small>Latest 10</small>" : "",
+                page.alertCount() > page.alerts().size() ? "<small>Showing 10 · Active holds first</small>" : "",
                 alerts.isEmpty() ? "<p>No alerts for this repository.</p>" : alerts,
                 reviews.isEmpty() ? "<p>No tracked pull requests on this page.</p>" : reviews,
                 before == null ? "" : "<a href=\"" + base + "\">First page</a>",
