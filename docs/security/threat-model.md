@@ -13,6 +13,7 @@
 - Boundary D: AI review outputs → public comments or isolated fix worker.
 - Boundary E: outbox → MCP/Dot callbacks, email and notifications.
 - Boundary F: native MCP client → scoped inspection and explicitly approved local commands.
+- Boundary G: operator browser → [private dashboard](../development/operator-dashboard.md) → scoped metadata snapshot.
 
 ## Threats → mandatory controls
 
@@ -91,3 +92,5 @@ Issue #35 runs an approved offline fix image on a dedicated rootless Podman VM. 
 Issue #36 sends only the approved head, workflow ID, diagnosis code, test profile and edit paths to the proposer. The current CI journal and scoped login govern admission and release. A separate pinned verifier reproduces the defined failure and tests the same recipe on the scoped patch in a fresh offline container. The recipe and images are trusted components. The patch remains untrusted, including after a passing test. [CI repair boundary and recovery](../development/ci-repair.md)
 
 Issue #37 exercises [abuse cases and concurrent limits](../architecture/testing-strategy.md#auto-fix-abuse-cases-and-loop-termination). The verifier supplies only a fixed path, home and temporary directory to the recipe and discards both diagnostic streams. Hostile text inside an otherwise eligible edit can still reach the private artifact. Human review of the actual change remains mandatory. [Operator handoff](../development/ci-repair.md#human-handoff)
+
+Issue #38 adds a private browser boundary. A trusted administrator binds a short-lived credential digest and actor to each approved viewer scope. Every GET locks the matching grants and active membership, intersects the deployment allowlist and checks expiry before returning a snapshot. Use an isolated HTTPS origin, clear credentials from browser storage, redact Authorization headers, restrict proxy forwarding and disable shared caching. Numeric IDs and commit SHAs remain sensitive metadata. The route accepts no commands. Browser viewers receive no database privileges. [Decision and limits](../adr/0015-operator-dashboard.md)

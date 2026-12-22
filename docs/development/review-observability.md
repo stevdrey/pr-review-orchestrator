@@ -2,6 +2,8 @@
 
 [Issue #30](https://github.com/stevdrey/pr-review-orchestrator/issues/30) adds a read-only PostgreSQL dashboard, a durable alert feed and structured log events. The database views apply to the service installation as a whole. Use a private connection and a dedicated operator login for this dashboard.
 
+For browser access limited to specific repositories, use the [private web dashboard](operator-dashboard.md). Keep the deployment-wide SQL observer role separate from browser viewers.
+
 ## Open the dashboard
 
 Apply Flyway V25, then provision a read-only group with the database administrator. This example assumes the default `public` schema. Grant group membership to the trusted dashboard or monitoring login out of band. The listed views provide all of its required data access.
