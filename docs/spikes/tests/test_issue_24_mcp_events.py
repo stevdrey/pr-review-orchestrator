@@ -223,6 +223,7 @@ class PostCallbackTest(unittest.TestCase):
               patch.object(tunnel.socket, "create_connection") as dial,
               patch.object(tunnel.ssl, "create_default_context") as tls,
               patch.object(tunnel.http.client, "HTTPSConnection") as https):
+            tls.return_value.minimum_version = tunnel.ssl.TLSVersion.MINIMUM_SUPPORTED
             connection = https.return_value
             connection.getresponse.return_value.status = 204
 
