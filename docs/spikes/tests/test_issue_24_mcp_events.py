@@ -223,6 +223,7 @@ class PostCallbackTest(unittest.TestCase):
               patch.object(tunnel.socket, "create_connection") as dial,
               patch.object(tunnel.ssl, "create_default_context") as tls,
               patch.object(tunnel.http.client, "HTTPSConnection") as https):
+            tls.return_value.minimum_version = tunnel.ssl.TLSVersion.MINIMUM_SUPPORTED
             connection = https.return_value
             connection.getresponse.return_value.status = 204
 
@@ -234,7 +235,8 @@ class PostCallbackTest(unittest.TestCase):
             tls.return_value.wrap_socket.assert_called_once_with(
                 dial.return_value.__enter__.return_value, server_hostname=host
             )
-            https.assert_called_once_with(host, timeout=5)
+            self.assertEqual(tunnel.ssl.TLSVersion.TLSv1_2, tls.return_value.minimum_version)
+            https.assert_called_once_with(host, timeout=5, context=tls.return_value)
             connection.request.assert_called_once_with("POST", path, expected_body, expected_headers)
             connection.close.assert_called_once_with()
 
