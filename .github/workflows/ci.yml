@@ -16,6 +16,8 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      ZULU_JDK: '27.0.1.1+4'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -23,14 +25,25 @@ jobs:
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: zulu
-          java-version: '27'
+          java-version: ${{ env.ZULU_JDK }}
+          check-latest: true
+      - name: Verify the provisioned Zulu JDK before starting Gradle
+        run: |
+          "$JAVA_HOME/bin/java" --version
+          properties=$("$JAVA_HOME/bin/java" -XshowSettings:properties -version 2>&1 | sed 's/^[[:space:]]*//')
+          grep -Fx 'java.vendor = Azul Systems, Inc.' <<< "$properties"
+          grep -Fx "java.runtime.version = $ZULU_JDK" <<< "$properties"
       - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
       - name: Validate local database configuration
         run: |
           docker info > /dev/null
           docker compose --env-file .env.example config --quiet
       - name: Build and test PostgreSQL migrations and offline Decisions replay
-        run: ./gradlew build
+        run: ./gradlew --no-daemon --no-build-cache -Dorg.gradle.java.home="$JAVA_HOME" build
+      - name: Confirm PostgreSQL integration tests ran
+        run: python3 -B ops/ci/verify_database.py
+      - name: Test report validation and packaged startup
+        run: python3 -B -m unittest discover -s ops/ci -v
       - name: Test spike tools offline
         run: python3 -B -m unittest discover -s docs/spikes/tests -p 'test_issue_*.py'
       - name: Test the offline CI repair verifier

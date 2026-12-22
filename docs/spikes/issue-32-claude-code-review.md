@@ -44,7 +44,7 @@ Missing entitlement, credential, complete diff, approved egress or budget means 
 
 ## Verification and limits
 
-Run the offline replay with JDK 27:
+Run the offline replay with a [verified Java 27 JDK](../security/java-runtime.md):
 
 ```sh
 ./gradlew --offline test --tests '*ClaudeCodeReviewSpikeTest'

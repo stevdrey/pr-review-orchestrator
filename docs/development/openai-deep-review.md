@@ -34,7 +34,7 @@ Supported settings under `orchestrator.openai-deep-review` are `enabled`, `api-k
 
 ## Verification
 
-Run `./gradlew --offline test --tests '*OpenAiDeepReviewIntegrationTest'` using JDK 27 and disposable PostgreSQL. The test fixture creates correlated baseline evidence through the existing classifier, then exercises the real deployment request and budget stores against a loopback Responses server. The fixture covers request and usage correlation, deduplication, permission and budget denials, policy changes after admission, stale heads, refusal, timeouts, rate limits, invalid JSON and locations, and accounting overage. No live provider request is required by the suite.
+Run `./gradlew --offline test --tests '*OpenAiDeepReviewIntegrationTest'` using a [verified Java 27 JDK](../security/java-runtime.md) and disposable PostgreSQL. The test fixture creates correlated baseline evidence through the existing classifier, then exercises the real deployment request and budget stores against a loopback Responses server. The fixture covers request and usage correlation, deduplication, permission and budget denials, policy changes after admission, stale heads, refusal, timeouts, rate limits, invalid JSON and locations, and accounting overage. No live provider request is required by the suite.
 
 On 2026-11-29, `./gradlew --offline clean build` passed all **512 tests**, including **23** for the OpenAI adapter. The usage fixture measured 100 reported input tokens, 25 output tokens and an estimated cost of 603 USD millionths at the configured fixture rates.
 

@@ -34,9 +34,15 @@ The optional [private MCP endpoint](docs/development/mcp-tools.md) offers scoped
 
 ## Getting started
 
-Install a JDK 27 distribution and Docker with Compose. From the repository root:
+Install a stable Java 27 JDK **27.0.1.1+4 or later in the 27 line** and Docker with Compose. Set `JAVA_HOME` and put its `bin` first on `PATH`. Check the vendor and full build against the [Java4Shell patch guidance](docs/security/java-runtime.md) before running Gradle or starting the service.
 
 ```sh
+java --version
+"$JAVA_HOME/bin/java" --version
+# Stop if either launcher is unpatched. Check the Launcher JVM separately from the build JVM.
+./gradlew --version
+./gradlew verifyJavaRuntime
+
 # Tests use a disposable PostgreSQL container; no .env or existing database is needed.
 ./gradlew clean build
 

@@ -16,6 +16,55 @@ java {
     toolchain { languageVersion = JavaLanguageVersion.of(27) }
 }
 
+object JavaRuntimePolicy {
+    val minimum = Runtime.Version.parse("27.0.1.1+4")
+
+    fun accepts(version: Runtime.Version) = version.feature() == 27 && version.pre().isEmpty &&
+        version.compareToIgnoreOptional(minimum) >= 0
+}
+
+// Runtime.version() runs in the build JVM. Check the wrapper launcher separately before starting Gradle.
+val verifyJavaRuntime = tasks.register("verifyJavaRuntime") {
+    group = "verification"
+    description = "Check the Gradle build JVM and toolchains. Verify the wrapper launcher separately."
+    val toolchains = tasks.withType<JavaCompile>().associate { it.name to it.javaCompiler.get().metadata } +
+        tasks.withType<Test>().associate { it.name to it.javaLauncher.get().metadata } +
+        tasks.withType<JavaExec>().associate { it.name to it.javaLauncher.get().metadata }
+    doLast {
+        val version = Runtime.version()
+        logger.lifecycle("Gradle build JVM: ${System.getProperty("java.vendor")} $version (${System.getProperty("os.arch")})")
+        logger.lifecycle("Verify the wrapper launcher separately with gradlew --version (Launcher JVM).")
+        check(JavaRuntimePolicy.accepts(version)) {
+            "CVE-2026-114938 requires a stable Java 27 JDK >= ${JavaRuntimePolicy.minimum}. Check JAVA_HOME and org.gradle.java.home."
+        }
+        val home = File(System.getProperty("java.home")).canonicalFile
+        toolchains.forEach { (task, jdk) ->
+            logger.lifecycle("$task JDK: ${jdk.vendor} ${jdk.javaRuntimeVersion}")
+            check(jdk.installationPath.asFile.canonicalFile == home && jdk.javaRuntimeVersion == version.toString()) {
+                "$task must use the verified Gradle JDK. Check your Gradle Java installations."
+            }
+        }
+    }
+}
+
+tasks.withType<JavaCompile>().configureEach { dependsOn(verifyJavaRuntime) }
+tasks.withType<JavaExec>().configureEach { dependsOn(verifyJavaRuntime) }
+
+// JavaRuntimeTest exercises the application guard against these same boundaries.
+val checkJavaRuntimePolicy = tasks.register("checkJavaRuntimePolicy") {
+    group = "verification"
+    val cases = layout.projectDirectory.file("src/test/resources/java-runtime.csv")
+    inputs.file(cases)
+    doLast {
+        cases.asFile.forEachLine { line ->
+            val (version, expected) = line.split(',')
+            check(JavaRuntimePolicy.accepts(Runtime.Version.parse(version)) == expected.toBooleanStrict()) {
+                "Unexpected Gradle runtime policy result for $version"
+            }
+        }
+    }
+}
+
 repositories { mavenCentral() }
 
 dependencyLocking { lockAllConfigurations() }
@@ -47,6 +96,7 @@ val decisionsSpikeCapture = layout.projectDirectory.file("docs/spikes/evidence/i
 val reviewObservabilityDashboard = layout.projectDirectory.file("docs/development/review-observability-dashboard.sql")
 
 tasks.withType<Test> {
+    dependsOn(verifyJavaRuntime, checkJavaRuntimePolicy)
     useJUnitPlatform()
     inputs.file(layout.projectDirectory.file("ops/ci-repair/verify_ci_fix.py"))
         .withPathSensitivity(PathSensitivity.RELATIVE)
