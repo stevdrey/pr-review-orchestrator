@@ -83,6 +83,7 @@ The bootstrap contains PostgreSQL/Flyway schema, database integration tests and 
 - [Opt-in GitHub finding publication](docs/development/finding-publication.md)
 - [Opt-in isolated fix worker and recovery](docs/development/fix-worker.md)
 - [Tested CI repair proposals](docs/development/ci-repair.md)
+- [Private web dashboard for repository operators](docs/development/operator-dashboard.md)
 - [Review observability, operator dashboard and alerts](docs/development/review-observability.md)
 - [CI reconciliation, iteration limits and human intervention](docs/development/ci-and-iteration-policy.md)
 - [Durable re-review planning from synchronize events](docs/development/synchronize-review-planning.md)

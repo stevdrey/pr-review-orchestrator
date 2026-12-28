@@ -50,6 +50,8 @@ Issue #36 adds [tested CI repair proposals](development/ci-repair.md) for an ope
 
 Issue #37 adds [auto-fix abuse and concurrency tests](architecture/testing-strategy.md#auto-fix-abuse-cases-and-loop-termination), restricts the verifier recipe environment and provides a [human handoff report](development/ci-repair.md#human-handoff) for local CI repair attempts.
 
+Issue #38 adds a [read-only operator web dashboard](development/operator-dashboard.md). Short-lived viewer grants limit installation and repository filters, current PR state, retained findings, daily metered usage and alerts to approved pairs. The route defaults to disabled.
+
 Issue #71 requires a [patched Java 27 runtime](security/java-runtime.md) for Gradle, the packaged service and operator commands. CI pins the Zulu build and verifies PostgreSQL test execution.
 
 | Phase | Priority | Outcome | Exit condition |

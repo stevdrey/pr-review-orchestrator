@@ -1,5 +1,6 @@
 package io.github.stevdrey.prrevieworchestrator;
 
+import static io.github.stevdrey.prrevieworchestrator.TestSchema.LATEST_MIGRATION;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
@@ -78,7 +79,6 @@ import tools.jackson.databind.json.JsonMapper;
 class DatabaseIntegrationTest {
     private static final String HEAD = "a".repeat(40);
     private static final String NEXT_HEAD = "b".repeat(40);
-    private static final int LATEST_MIGRATION = 36;
 
     @Container
     static final PostgreSQLContainer POSTGRES = new PostgreSQLContainer(DockerImageName.parse(Objects.requireNonNull(
@@ -773,6 +773,15 @@ class DatabaseIntegrationTest {
             var response = client.send(request, HttpResponse.BodyHandlers.ofString());
             assertEquals(200, response.statusCode(), response.body());
             assertEquals("UP", JsonPath.read(response.body(), "$.status"), response.body());
+        }
+    }
+
+    @Test
+    void dashboardIsDisabledByDefault() throws Exception {
+        var request = HttpRequest.newBuilder(URI.create("http://localhost:" + port + "/operator/dashboard/"))
+                .timeout(Duration.ofSeconds(10)).GET().build();
+        try (var client = HttpClient.newHttpClient()) {
+            assertEquals(404, client.send(request, HttpResponse.BodyHandlers.discarding()).statusCode());
         }
     }
 
