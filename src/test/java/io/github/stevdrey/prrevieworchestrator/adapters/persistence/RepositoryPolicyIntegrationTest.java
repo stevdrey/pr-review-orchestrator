@@ -305,7 +305,9 @@ class RepositoryPolicyIntegrationTest {
             try {
                 assertTrue(entered.await(5, TimeUnit.SECONDS));
                 var stopResult = workers.submit(() -> owner.submit(login, pr, stop));
-                assertThrows(TimeoutException.class, () -> stopResult.get(150, TimeUnit.MILLISECONDS));
+                assertThrows(TimeoutException.class, () -> stopResult.get(3500, TimeUnit.MILLISECONDS));
+                // The waiting stop holds this PR's lock, yet the page stays readable.
+                assertFalse(owner.read(login, pr, null).reviews().stopped());
                 release.countDown();
                 send.get(5, TimeUnit.SECONDS);
                 assertEquals(OwnerCommand.Outcome.APPLIED, stopResult.get(5, TimeUnit.SECONDS));

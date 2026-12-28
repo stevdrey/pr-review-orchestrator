@@ -16,6 +16,7 @@ import io.github.stevdrey.prrevieworchestrator.domain.ReviewEvidence;
 import io.github.stevdrey.prrevieworchestrator.domain.ReviewTransition;
 import io.github.stevdrey.prrevieworchestrator.ports.OwnerControlStore;
 import java.sql.Timestamp;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Objects;
@@ -30,6 +31,9 @@ import org.springframework.stereotype.Repository;
 @ConditionalOnProperty(prefix = "orchestrator.owner", name = "enabled", havingValue = "true")
 public class JdbcOwnerControlStore implements OwnerControlStore {
     private static final int PAGE_SIZE = 10;
+    private static final Duration DEADLINE = Duration.ofSeconds(3);
+    /** Outlasts a 45-second send holding the PR lock, then another holding the shared policy lock. */
+    private static final Duration SWITCH_DEADLINE = Duration.ofSeconds(100);
     private final JdbcTemplate jdbc;
     private final RepositoryAuthorization authorization;
     private final JdbcReviewStateStore states;
@@ -49,7 +53,15 @@ public class JdbcOwnerControlStore implements OwnerControlStore {
     private record Session(Grant grant, PullRequestReview review, ReviewSwitch reviews, boolean policyHeld) {}
 
     private <T> T locked(Login login, PullRequestId pr, boolean editingSwitch, Function<Session, T> work) {
-        return states.transaction(() -> authorization.requireAuthorized(pr.scope()), () -> {
+        return session(login, pr, editingSwitch ? SWITCH_DEADLINE : DEADLINE, () -> {
+            // Same order as request admission and final send. Never upgrade a shared policy lock.
+            PostgresLocks.lockPr(jdbc, pr);
+            policy.lock(pr.scope(), editingSwitch);
+        }, work);
+    }
+
+    private <T> T session(Login login, PullRequestId pr, Duration deadline, Runnable locks, Function<Session, T> work) {
+        return states.transaction(deadline, () -> authorization.requireAuthorized(pr.scope()), () -> {
             var grant = jdbc.query("""
                     SELECT id, actor_id, expires_at FROM owner_grants
                     WHERE token_sha256 = ? AND actor_id = ? AND installation_id = ? AND repository_id = ?
@@ -58,9 +70,7 @@ public class JdbcOwnerControlStore implements OwnerControlStore {
                     """, (rs, row) -> new Grant(rs.getObject(1, UUID.class), rs.getLong(2), rs.getTimestamp(3).toInstant()),
                     login.digest(), login.actor(), pr.scope().installationId(), pr.scope().repositoryId())
                     .stream().findFirst().orElseThrow(AuthorizationDenied::new);
-            // Same order as request admission and final send. Never upgrade a shared policy lock.
-            PostgresLocks.lockPr(jdbc, pr);
-            policy.lock(pr.scope(), editingSwitch);
+            locks.run();
             requireLive(grant.expires());
             var review = states.load(pr, false).orElseThrow(() -> new ReviewConflict(ReviewConflict.Code.NOT_FOUND));
             T result = work.apply(new Session(grant, review, policy.reviewSwitch(pr.scope()), policy.current(pr.scope()).held()));
@@ -75,7 +85,8 @@ public class JdbcOwnerControlStore implements OwnerControlStore {
 
     @Override
     public View read(Login login, PullRequestId pr, UUID after) {
-        return locked(login, pr, false, session -> {
+        // Stay readable while a send holds the locks. Every decision rechecks its signed target under them.
+        return session(login, pr, DEADLINE, () -> {}, session -> {
             var rows = findings(session.review(), after, null);
             var page = rows.stream().limit(PAGE_SIZE).toList();
             return new View(session.review(), session.grant().expires(), session.reviews(), session.policyHeld(),

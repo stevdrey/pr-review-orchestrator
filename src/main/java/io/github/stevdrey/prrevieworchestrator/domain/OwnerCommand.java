@@ -11,8 +11,8 @@ public record OwnerCommand(Intent intent, String reason) {
 
         public boolean needsRemoteHead() {
             return switch (this) {
-                case PAUSE, STOP_REVIEWS, CANCEL_APPROVAL -> false;
-                case APPROVE_RESUME, RESUME, ACKNOWLEDGE, DISMISS, RESTORE_REVIEWS -> true;
+                case PAUSE, STOP_REVIEWS, RESTORE_REVIEWS, CANCEL_APPROVAL -> false;
+                case APPROVE_RESUME, RESUME, ACKNOWLEDGE, DISMISS -> true;
             };
         }
 

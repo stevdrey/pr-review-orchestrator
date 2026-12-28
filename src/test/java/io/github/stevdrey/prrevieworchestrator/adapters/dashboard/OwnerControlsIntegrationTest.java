@@ -11,6 +11,7 @@ import io.github.stevdrey.prrevieworchestrator.domain.*;
 import io.github.stevdrey.prrevieworchestrator.domain.FixCorrelation.Head;
 import io.github.stevdrey.prrevieworchestrator.domain.ReviewEvidence.*;
 import io.github.stevdrey.prrevieworchestrator.domain.ReviewTransition.Action;
+import io.github.stevdrey.prrevieworchestrator.ports.OwnerControlStore;
 import io.github.stevdrey.prrevieworchestrator.ports.PullRequestHead;
 import java.net.URI;
 import java.net.URLEncoder;
@@ -76,6 +77,7 @@ class OwnerControlsIntegrationTest {
     @Autowired JdbcTemplate jdbc;
     @Autowired ReviewLifecycle lifecycle;
     @Autowired IngestReviewEvidence evidence;
+    @Autowired OwnerControlStore owners;
     @MockitoBean PullRequestHead heads;
 
     @AfterAll
@@ -283,7 +285,10 @@ class OwnerControlsIntegrationTest {
         }
         step(Action.BASELINE_CLEAN);
         assertThat(current().baselineCleanSha()).isEqualTo(HEAD);
-        observe(cycle, kind, 3);
+        observe(cycle, kind, 2, 3);
+        assertThat(current().baselineCleanSha()).isEqualTo(HEAD);
+        assertThat(page()).contains("DISMISSED").doesNotContain(">Dismiss<");
+        observe(cycle, kind, 3, 4);
         assertThat(current().baselineCleanSha()).isNull();
         assertThat(current().state()).isEqualTo(PullRequestReview.State.ACTION_REQUIRED);
         assertThat(page()).contains("OPEN", ">Dismiss<");
@@ -323,6 +328,25 @@ class OwnerControlsIntegrationTest {
         assertThat(page()).contains("Release emergency stop");
     }
 
+    @Test
+    void releaseNeedsNoGithubReadOrOpenPullRequest() throws Exception {
+        when(heads.current(PR)).thenThrow(new IllegalStateException("offline"));
+        assertThat(post(form(page(), "STOP_REVIEWS")).statusCode()).isEqualTo(303);
+        assertThat(post(form(page(), "RESTORE_REVIEWS")).statusCode()).isEqualTo(303);
+        assertThat(page()).contains("Stop repository reviews");
+
+        doReturn(new Head(PR, HEAD, false, false)).when(heads).current(PR);
+        assertThat(post(form(page(), "STOP_REVIEWS")).statusCode()).isEqualTo(303);
+        assertThat(post(form(page(), "RESTORE_REVIEWS")).statusCode()).isEqualTo(303);
+
+        assertThat(post(form(page(), "STOP_REVIEWS")).statusCode()).isEqualTo(303);
+        var login = new OwnerControlStore.Login(17, digest(TOKEN));
+        var disconnected = new OwnerPage(new OwnerForm(login, PR), PATH, owners.read(login, PR, null), false)
+                .render(17, "nonce", "");
+        assertThat(disconnected).contains("GitHub head checks unavailable", "Release emergency stop");
+        assertThat(post(form(disconnected, "RESTORE_REVIEWS")).statusCode()).isEqualTo(303);
+    }
+
     private UUID createCycle() {
         var cycle = UUID.randomUUID();
         jdbc.update("""
@@ -332,7 +356,9 @@ class OwnerControlsIntegrationTest {
         return cycle;
     }
 
-    private void observe(UUID cycle, Kind kind, int revision) {
+    private void observe(UUID cycle, Kind kind, int revision) { observe(cycle, kind, revision, revision); }
+
+    private void observe(UUID cycle, Kind kind, int revision, int read) {
         var time = Instant.parse("2026-12-01T00:00:00Z").plusSeconds(revision);
         String hash = digest("body-" + revision);
         boolean review = kind == Kind.REVIEW;
@@ -342,7 +368,8 @@ class OwnerControlsIntegrationTest {
                 : new Source("private-id", kind, review ? "private-id" : null, null, null, "private-reviewer",
                         review ? HEAD : null, null, hash, time, review ? "COMMENTED" : null,
                         null, null, null, null, null, Severity.UNKNOWN, Feedback.NEEDS_HUMAN);
-        assertThat(evidence.ingest(new Snapshot(UUID.randomUUID(), cycle, PR, "github", HEAD, time, List.of(source)))).isTrue();
+        assertThat(evidence.ingest(new Snapshot(UUID.randomUUID(), cycle, PR, "github", HEAD,
+                Instant.parse("2026-12-01T00:00:00Z").plusSeconds(read), List.of(source)))).isTrue();
     }
 
     private void pauseAndApprove() throws Exception {

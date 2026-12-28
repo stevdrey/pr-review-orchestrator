@@ -36,10 +36,17 @@ public class JdbcReviewStateStore implements ReviewStateStore {
     }
 
     <T> T transaction(Runnable authorize, Supplier<T> operation) {
+        return transaction(DEADLINE, authorize, operation);
+    }
+
+    /** A longer deadline is only for work that must wait behind bounded sends. */
+    <T> T transaction(Duration deadline, Runnable authorize, Supplier<T> operation) {
+        var bounded = new TransactionTemplate(transactions.getTransactionManager(), transactions);
+        bounded.setTimeout(Math.toIntExact(deadline.toSeconds()));
         try {
-            return transactions.execute(status -> {
+            return bounded.execute(status -> {
                 try {
-                    PostgresDeadlines.apply(jdbc, DEADLINE);
+                    PostgresDeadlines.apply(jdbc, deadline);
                     authorize.run();
                     return operation.get();
                 } catch (RuntimeException failure) {

@@ -46,7 +46,7 @@ record OwnerPage(OwnerForm form, String path, View view, boolean connected) {
                 </main></body></html>
                 """, pr.number(), nonce, css, actor, path, pr.number(), pr.scope().repositoryId(), pr.scope().installationId(),
                 TIME.format(view.expires()), review.state(), review.ci(), review.version(), review.headSha(),
-                connected ? "" : "<div class=\"alert\">GitHub head checks unavailable. Only protective actions are enabled.</div>",
+                connected ? "" : "<div class=\"alert\">GitHub head checks unavailable. Resume and finding decisions are disabled.</div>",
                 lifecycle(), emergency(), view.findings().size(),
                 findings.isEmpty() ? "<p>No eligible findings on this page.</p>" : findings,
                 view.next() == null ? "" : "<a class=\"pages\" href=\"?after=" + view.next() + "\">Next findings →</a>",
@@ -81,8 +81,8 @@ record OwnerPage(OwnerForm form, String path, View view, boolean connected) {
         boolean stopped = view.reviews().stopped();
         return "<article><h3>Repository emergency stop &nbsp; "
                 + (stopped ? "<span class=\"badge red\">Active</span>" : "<span class=\"badge gray\">Off</span>")
-                + "</h3><p>Blocks new review sends and finding publication across all PRs in this installation and repository."
-                + " In-flight calls can finish.</p>"
+                + "</h3><p>Blocks new review sends, finding publication and repair attempts across all PRs"
+                + " in this installation and repository. In-flight calls can finish.</p>"
                 + (view.policyHeld() ? "<p><b>A separate repository policy hold is active.</b></p>" : "")
                 + decision(stopped ? RESTORE_REVIEWS : STOP_REVIEWS, view.reviews().id(), null,
                         stopped ? "Release emergency stop" : "Stop repository reviews") + "</article>";
