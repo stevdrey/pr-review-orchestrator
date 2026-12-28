@@ -2,6 +2,8 @@
 
 [Issue #38](https://github.com/stevdrey/pr-review-orchestrator/issues/38) adds a browser view under [ADR 0015](../adr/0015-operator-dashboard.md). The route is disabled by default. It has no controls to run providers, edit policy, approve, merge or resolve findings.
 
+When [owner controls](owner-controls.md) are separately enabled, each PR links to a private page that requires its own owner credential. Viewer grants retain read-only access. With V38, the dashboard runtime also needs `SELECT` on `owner_inline_dispositions` for the shared finding projection.
+
 ## Enable for a private deployment
 
 1. Apply Flyway V37 with the migration owner. Keep the runtime login separate from the database owner and provisioning administrator. Browser users need no database access.

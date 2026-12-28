@@ -782,6 +782,10 @@ class DatabaseIntegrationTest {
                 .timeout(Duration.ofSeconds(10)).GET().build();
         try (var client = HttpClient.newHttpClient()) {
             assertEquals(404, client.send(request, HttpResponse.BodyHandlers.discarding()).statusCode());
+            var owner = HttpRequest.newBuilder(URI.create("http://localhost:" + port + "/operator/owner/101/1001/39"));
+            assertEquals(404, client.send(owner.GET().build(), HttpResponse.BodyHandlers.discarding()).statusCode());
+            assertEquals(404, client.send(owner.POST(HttpRequest.BodyPublishers.noBody()).build(),
+                    HttpResponse.BodyHandlers.discarding()).statusCode());
         }
     }
 

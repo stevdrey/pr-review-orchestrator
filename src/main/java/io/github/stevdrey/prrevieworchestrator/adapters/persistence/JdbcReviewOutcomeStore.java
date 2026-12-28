@@ -137,8 +137,9 @@ public class JdbcReviewOutcomeStore implements ReviewOutcomeStore {
         // Valid only for the uniquely latest snapshot: retained occurrences link to it, and ingesting a changed
         // source revision reopens its finding.
         var closedInline = Set.copyOf(jdbc.queryForList("""
-                SELECT source_id FROM findings WHERE evidence_snapshot_id = ? AND source_kind = 'REVIEW_COMMENT'
-                    AND status IN ('DISMISSED', 'VERIFIED_FIXED')
+                SELECT f.source_id FROM findings f LEFT JOIN owner_inline_dispositions d ON d.id = f.id
+                WHERE f.evidence_snapshot_id = ? AND f.source_kind = 'REVIEW_COMMENT'
+                    AND coalesce(d.status, f.status) IN ('DISMISSED', 'VERIFIED_FIXED')
                 """, String.class, snapshot.id()));
         var outcome = classifier.classify(run, assessment.expectedVersion(), assessment.completion(), snapshot, pending,
                 dismissed, closedInline);

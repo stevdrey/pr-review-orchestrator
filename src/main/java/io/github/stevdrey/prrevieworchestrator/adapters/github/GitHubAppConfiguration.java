@@ -1,6 +1,7 @@
 package io.github.stevdrey.prrevieworchestrator.adapters.github;
 
 import io.github.stevdrey.prrevieworchestrator.application.RepositoryAuthorization;
+import io.github.stevdrey.prrevieworchestrator.ports.PullRequestHead;
 import io.github.stevdrey.prrevieworchestrator.ports.ReviewGuidanceSource;
 import java.net.URI;
 import java.nio.file.Path;
@@ -35,5 +36,11 @@ public class GitHubAppConfiguration {
     @ConditionalOnProperty(prefix = "orchestrator.github", name = "enabled", havingValue = "true")
     ReviewGuidanceSource gitHubReviewGuidanceSource(GitHubInstallationTokens tokens) {
         return new GitHubReviewGuidanceSource(tokens, URI.create("https://api.github.com/"));
+    }
+
+    @Bean
+    @ConditionalOnProperty(name = {"orchestrator.github.enabled", "orchestrator.owner.enabled"}, havingValue = "true")
+    PullRequestHead gitHubPullRequestHead(GitHubInstallationTokens tokens) {
+        return new GitHubPullRequestHead(tokens, URI.create("https://api.github.com/"));
     }
 }

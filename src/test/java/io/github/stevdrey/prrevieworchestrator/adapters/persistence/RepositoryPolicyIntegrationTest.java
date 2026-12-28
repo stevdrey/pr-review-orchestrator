@@ -4,6 +4,7 @@ import static io.github.stevdrey.prrevieworchestrator.ports.RepositoryPolicyStor
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.github.stevdrey.prrevieworchestrator.adapters.operator.RepositoryPolicyCommand;
+import io.github.stevdrey.prrevieworchestrator.application.OwnerControls;
 import io.github.stevdrey.prrevieworchestrator.application.RepositoryAuthorization;
 import io.github.stevdrey.prrevieworchestrator.application.RepositoryPolicyOperator;
 import io.github.stevdrey.prrevieworchestrator.domain.AuthorizationDenied;
@@ -12,6 +13,9 @@ import io.github.stevdrey.prrevieworchestrator.domain.DurableWork.Intent;
 import io.github.stevdrey.prrevieworchestrator.domain.DurableWork.Lease;
 import io.github.stevdrey.prrevieworchestrator.domain.DurableWork.Limits;
 import io.github.stevdrey.prrevieworchestrator.domain.DurableWork.Queue;
+import io.github.stevdrey.prrevieworchestrator.domain.FixCorrelation.Head;
+import io.github.stevdrey.prrevieworchestrator.domain.OwnerCommand;
+import io.github.stevdrey.prrevieworchestrator.ports.OwnerControlStore.Login;
 import java.time.Duration;
 import java.util.UUID;
 import io.github.stevdrey.prrevieworchestrator.domain.PullRequestId;
@@ -263,6 +267,66 @@ class RepositoryPolicyIntegrationTest {
                 "UPDATE review_requests SET repository_policy_version = 4 WHERE id = ?", first.id()));
         assertFalse(reserve(pending).created());
         assertTrue(reserve(request(9, "BASELINE", "codex")).created());
+    }
+
+    @Test
+    void ownerEmergencyStopFencesOtherPrSendsAndQueueClaimsIndependentlyOfOperatorPolicy() throws Exception {
+        var manager = new DataSourceTransactionManager(jdbc.getDataSource());
+        var states = new JdbcReviewStateStore(jdbc, manager);
+        var owner = new OwnerControls(new JdbcOwnerControlStore(jdbc, authorization, states,
+                new JdbcGeneralFeedbackStore(jdbc, manager)), pr -> new Head(pr, "a".repeat(40), true, false));
+        var login = new Login(17, "e".repeat(64));
+        jdbc.update("""
+                INSERT INTO owner_grants (actor_id, token_sha256, installation_id, repository_id, expires_at)
+                VALUES (17, ?, 101, 1001, now() + interval '10 minutes')
+                """, login.digest());
+        var pr = new PullRequestId(SCOPE, 39);
+        var head = states.create(pr, "a".repeat(40), this::authorize);
+        var snapshot = operator.change(SCOPE, ACTOR, 0, CONFIGURE, ENABLED);
+        var queue = new JdbcWorkQueue(jdbc, manager, new Limits(Duration.ofSeconds(30), Duration.ofSeconds(2), Duration.ofSeconds(8)));
+        var lease = new Lease(Queue.INBOX, UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(), 1);
+        queue.enqueue(new Event(lease, SCOPE, "pull_request", "synchronize", 7, head.headSha()),
+                new Intent(7, head.headSha(), "BASELINE", "codex", "REQUEST_REVIEW"), null, snapshot.version());
+        var inFlight = request(8, "BASELINE", "codex");
+        var pending = request(9, "BASELINE", "codex");
+        var first = reserve(inFlight);
+        var second = reserve(pending);
+        var stop = new OwnerCommand(new OwnerCommand.Intent(UUID.randomUUID(), head.headSha(), 0,
+                OwnerCommand.Action.STOP_REVIEWS, null, null), "Incident");
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        try (var workers = Executors.newFixedThreadPool(2)) {
+            var send = workers.submit(() -> requests.send(inFlight, first.id(), this::authorize, guards -> {
+                guards.run();
+                entered.countDown();
+                await(release);
+                return new Receipt(9001, true);
+            }));
+            try {
+                assertTrue(entered.await(5, TimeUnit.SECONDS));
+                var stopResult = workers.submit(() -> owner.submit(login, pr, stop));
+                assertThrows(TimeoutException.class, () -> stopResult.get(150, TimeUnit.MILLISECONDS));
+                release.countDown();
+                send.get(5, TimeUnit.SECONDS);
+                assertEquals(OwnerCommand.Outcome.APPLIED, stopResult.get(5, TimeUnit.SECONDS));
+            } finally {
+                release.countDown();
+            }
+        }
+        assertTrue(queue.claimCommand().isEmpty());
+        assertEquals(ReviewRequestFailure.Code.HUMAN_INTERVENTION_REQUIRED, assertThrows(ReviewRequestFailure.class,
+                () -> requests.send(pending, second.id(), this::authorize, guards -> fail("stopped send"))).code());
+        assertEquals(ReviewRequestFailure.Code.HUMAN_INTERVENTION_REQUIRED, assertThrows(ReviewRequestFailure.class,
+                () -> reserve(request(10, "BASELINE", "codex"))).code());
+        operator.change(SCOPE, ACTOR, 1, PAUSE, null);
+        var restore = new OwnerCommand(new OwnerCommand.Intent(UUID.randomUUID(), head.headSha(), 0,
+                OwnerCommand.Action.RESTORE_REVIEWS, stop.intent().id(), null), "Recovered");
+        assertEquals(OwnerCommand.Outcome.APPLIED, owner.submit(login, pr, restore));
+        assertTrue(queue.claimCommand().isEmpty());
+        assertTrue(operator.read(SCOPE, ACTOR).held());
+        operator.change(SCOPE, ACTOR, 2, RESUME, null);
+        assertTrue(queue.claimCommand().isPresent());
+        assertTrue(reserve(request(10, "BASELINE", "codex")).created());
     }
 
     @Test

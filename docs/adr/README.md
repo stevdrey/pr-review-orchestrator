@@ -19,6 +19,7 @@ ADRs capture persistent architectural intent. **Accepted** means the decision is
 | [0013](0013-fix-worker-database-roles.md) | Scoped database operator and recovery functions for the fix worker | Accepted for the local operator path. |
 | [0014](0014-verified-ci-repair-proposals.md) | Current-head CI diagnosis and independent offline patch verification | Accepted for the local operator path. |
 | [0015](0015-operator-dashboard.md) | Repository-scoped read-only web dashboard | Accepted for private deployments. |
+| [0016](0016-owner-controls.md) | Scoped owner decisions, temporary approvals and review stops | Accepted for private deployments. |
 
 ## Writing a new ADR
 

@@ -8,6 +8,7 @@ import io.github.stevdrey.prrevieworchestrator.domain.RepositoryReviewPolicy.Sna
 import io.github.stevdrey.prrevieworchestrator.domain.RepositoryScope;
 import io.github.stevdrey.prrevieworchestrator.domain.ReviewConflict;
 import io.github.stevdrey.prrevieworchestrator.domain.ReviewOutcome.Stage;
+import io.github.stevdrey.prrevieworchestrator.ports.OwnerControlStore.ReviewSwitch;
 import io.github.stevdrey.prrevieworchestrator.ports.RepositoryPolicyStore;
 import io.github.stevdrey.prrevieworchestrator.ports.RepositoryPolicyStore.Change;
 import java.sql.ResultSet;
@@ -92,12 +93,29 @@ public final class JdbcRepositoryPolicy {
     }
 
     Snapshot lockCurrent(RepositoryScope scope) {
-        jdbc.query("SELECT pg_advisory_xact_lock_shared(hashtextextended(?, 0))", rs -> {},
-                "review-policy:" + scope.installationId() + ":" + scope.repositoryId());
+        lock(scope, false);
+        var policy = current(scope);
+        return reviewSwitch(scope).stopped() ? new Snapshot(policy.version(), policy.policy(), true) : policy;
+    }
+
+    void lock(RepositoryScope scope, boolean exclusive) {
+        String sql = exclusive ? "SELECT pg_advisory_xact_lock(hashtextextended(?, 0))"
+                : "SELECT pg_advisory_xact_lock_shared(hashtextextended(?, 0))";
+        jdbc.query(sql, rs -> {}, "review-policy:" + scope.installationId() + ":" + scope.repositoryId());
+    }
+
+    Snapshot current(RepositoryScope scope) {
         return jdbc.query("""
                 SELECT * FROM repository_review_policy_versions WHERE installation_id = ? AND repository_id = ?
                 ORDER BY version DESC LIMIT 1
                 """, this::snapshot, scope.installationId(), scope.repositoryId()).stream().findFirst().orElse(DEFAULT);
+    }
+
+    ReviewSwitch reviewSwitch(RepositoryScope scope) {
+        return jdbc.query("""
+                SELECT command_id, stopped FROM owner_review_switches WHERE installation_id = ? AND repository_id = ?
+                """, (rs, row) -> new ReviewSwitch(rs.getObject(1, UUID.class), rs.getBoolean(2)),
+                scope.installationId(), scope.repositoryId()).stream().findFirst().orElse(new ReviewSwitch(null, false));
     }
 
     Snapshot pinned(RepositoryScope scope, Long version) {

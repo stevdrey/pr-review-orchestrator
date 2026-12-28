@@ -104,11 +104,14 @@ public final class JdbcWorkQueue implements WorkQueue {
         return transaction(() -> {
             var lease = claim(Queue.OUTBOX, filter + """
                      AND (command_type <> 'REQUEST_REVIEW' OR status <> 'PENDING' OR attempts >= max_attempts
-                         OR NOT coalesce((
+                         OR (NOT EXISTS (SELECT 1 FROM owner_review_switches s WHERE s.stopped
+                            AND (s.installation_id, s.repository_id) =
+                                (outbox_commands.installation_id, outbox_commands.repository_id))
+                         AND NOT coalesce((
                          SELECT held FROM repository_review_policy_versions policy
                          WHERE (policy.installation_id, policy.repository_id) =
                              (outbox_commands.installation_id, outbox_commands.repository_id)
-                         ORDER BY version DESC LIMIT 1), false))
+                         ORDER BY version DESC LIMIT 1), false)))
                     """, args);
             if (lease.isEmpty()) return Optional.empty();
             try {
@@ -294,8 +297,8 @@ public final class JdbcWorkQueue implements WorkQueue {
 
     private boolean reviewStatePermits(PullRequestId pr, Intent intent, boolean requireCi) {
         return jdbc.query("""
-                SELECT CASE WHEN head_sha IS DISTINCT FROM ? THEN NOT ?
-                    ELSE state <> 'PAUSED' AND (NOT ? OR ci_status IS NOT DISTINCT FROM 'PASSED') END
+                SELECT state <> 'PAUSED' AND CASE WHEN head_sha IS DISTINCT FROM ? THEN NOT ?
+                    ELSE NOT ? OR ci_status IS NOT DISTINCT FROM 'PASSED' END
                 FROM pr_review_states WHERE (installation_id, repository_id, pr_number) = (?, ?, ?)
                 """, (rs, row) -> rs.getBoolean(1), intent.expectedHeadSha(), requireCi, requireCi,
                 pr.scope().installationId(), pr.scope().repositoryId(), pr.number()).stream().findFirst().orElse(!requireCi);
