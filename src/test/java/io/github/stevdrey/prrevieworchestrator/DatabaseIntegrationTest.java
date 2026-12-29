@@ -861,6 +861,92 @@ class DatabaseIntegrationTest {
     }
 
     @Test
+    void backupRestoresReplayProtectionAndOwnerStop() throws Exception {
+        // pg_dump needs committed rows. Keep both databases separate from the rollback-only fixtures.
+        var source = recoveryDatabase("drill_source");
+        Flyway.configure().dataSource(source).load().migrate();
+        var jdbc = new JdbcTemplate(source);
+        jdbc.update("INSERT INTO installations (installation_id, account_id) VALUES (101, 1)");
+        jdbc.update("""
+                INSERT INTO installation_repositories (installation_id, repository_id, enabled)
+                VALUES (101, 1001, true)
+                """);
+        jdbc.update("""
+                INSERT INTO pr_review_states (installation_id, repository_id, pr_number, head_sha)
+                VALUES (101, 1001, 7, ?)
+                """, HEAD);
+        jdbc.update(OWNER_SWITCH, 101, 1001, 7, HEAD, "STOP_REVIEWS");
+        jdbc.update("UPDATE owner_grants SET revoked_at = clock_timestamp()");
+        String delivery = UUID.randomUUID().toString();
+        String event = """
+                INSERT INTO inbox_events (id, delivery_id, event_type, event_action, installation_id, repository_id,
+                    pr_number, head_sha, payload_sha256, correlation_id, verified_at)
+                VALUES (gen_random_uuid(), ?, 'pull_request', 'opened', 101, 1001, 7, ?, ?, gen_random_uuid(), now())
+                """;
+        jdbc.update(event, delivery, HEAD, "c".repeat(64));
+        jdbc.update("""
+                INSERT INTO review_requests (id, request_key, installation_id, repository_id, pr_number, head_sha,
+                    stage, provider, actor_id, iteration, state, request_trigger, source_delivery_id)
+                SELECT gen_random_uuid(), ?, installation_id, repository_id, pr_number, head_sha,
+                    'BASELINE', 'codex', 17, 1, 'ATTEMPTED', 'PR_OPENED', id FROM inbox_events
+                """, "101/1001/7/" + HEAD + "/BASELINE/codex");
+        jdbc.update("""
+                INSERT INTO provider_usage_attempts (invocation_id, ordinal, installation_id, repository_id,
+                    pr_number, head_sha, provider, model, billing_account, pricing_effective_date, admitted_at,
+                    budget_day, max_tokens, max_usd_micros, charged_tokens, charged_usd_micros, outcome)
+                VALUES (gen_random_uuid(), 1, 101, 1001, 7, ?, 'fixture', 'test', 'drill', DATE '2026-01-01',
+                    TIMESTAMPTZ '2026-01-02 12:00:00+00', DATE '2026-01-02', 100, 200, 100, 200, 'UNKNOWN')
+                """, HEAD);
+
+        POSTGRES.copyFileToContainer(MountableFile.forHostPath("docs/operations/recovery-check.sql"),
+                "/tmp/recovery-check.sql");
+        String before = recoverySummary("drill_source");
+        assertTrue(before.lines().anyMatch("owner_stops|1"::equals));
+        assertTrue(before.lines().anyMatch("2026-01-02|1|100|200|1"::equals));
+        String archive = "/tmp/drill.dump";
+        postgresCommand("pg_dump", "-U", POSTGRES.getUsername(), "--format=custom", "--file", archive, "drill_source");
+        var target = recoveryDatabase("drill_restored");
+        postgresCommand("pg_restore", "-U", POSTGRES.getUsername(), "--exit-on-error", "--single-transaction",
+                "-d", "drill_restored", archive);
+
+        assertEquals(before, recoverySummary("drill_restored"));
+        var restored = Flyway.configure().dataSource(target).load();
+        restored.validate();
+        assertEquals(0, restored.migrate().migrationsExecuted);
+        var recovered = new JdbcTemplate(target);
+        assertEquals(LATEST_MIGRATION, recovered.queryForObject(
+                "SELECT count(*) FROM flyway_schema_history WHERE success", Integer.class));
+        assertTrue(recovered.queryForObject("""
+                SELECT s.stopped AND g.revoked_at IS NOT NULL FROM owner_review_switches s
+                JOIN owner_actions a USING (command_id) JOIN owner_grants g ON g.id = a.grant_id
+                WHERE s.installation_id = 101 AND s.repository_id = 1001
+                """, Boolean.class));
+        assertEquals("ATTEMPTED", recovered.queryForObject("""
+                SELECT r.state FROM review_requests r JOIN inbox_events e ON e.id = r.source_delivery_id
+                WHERE e.delivery_id = ? AND r.head_sha = ? AND r.iteration = 1
+                """, String.class, delivery, HEAD));
+        assertJdbcState("23505", () -> recovered.update(event, delivery, HEAD, "d".repeat(64)));
+        assertJdbcState("23505", () -> recovered.update(event, UUID.randomUUID().toString(), HEAD, "c".repeat(64)));
+    }
+
+    private DataSource recoveryDatabase(String name) throws Exception {
+        postgresCommand("createdb", "-U", POSTGRES.getUsername(), "--template=template0", name);
+        String url = POSTGRES.getJdbcUrl().replace("/" + POSTGRES.getDatabaseName(), "/" + name);
+        return new DriverManagerDataSource(url, POSTGRES.getUsername(), POSTGRES.getPassword());
+    }
+
+    private String recoverySummary(String name) throws Exception {
+        return postgresCommand("psql", "-XqAt", "-U", POSTGRES.getUsername(), "-d", name,
+                "-f", "/tmp/recovery-check.sql");
+    }
+
+    private String postgresCommand(String... command) throws Exception {
+        var result = POSTGRES.execInContainer(command);
+        assertEquals(0, result.getExitCode(), result.getStderr());
+        return result.getStdout();
+    }
+
+    @Test
     void v1DatabaseUpgradesWithoutRewritingLegacyInboxEvidence() throws SQLException {
         String schema = "upgrade_fixture";
         try {
