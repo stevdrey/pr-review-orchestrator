@@ -65,6 +65,8 @@ The bootstrap contains PostgreSQL/Flyway schema, database integration tests and 
 
 - [Roadmap](docs/ROADMAP.md)
 - [Architecture](docs/architecture/overview.md)
+- [Deployment, credentials, incident response, recovery and retention](docs/operations/README.md)
+- [Recovery drills and verification limits](docs/operations/verification.md)
 - [Local database setup and rollback](docs/development/database.md)
 - [Durable dispatch, adapter contracts and recovery](docs/development/durable-dispatch.md)
 - [GitHub App registration, authorization and rotation](docs/github/app-setup.md)
