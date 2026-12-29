@@ -11,7 +11,7 @@ class DashboardControllerTest {
     void rejectsCleartextNetworkRequestsAndAmbiguousCredentialsBeforeDatabaseAccess() throws IOException {
         var controller = new DashboardController((actor, digest, installation, repository, before) -> {
             throw new AssertionError("Unexpected dashboard access");
-        });
+        }, false);
         var request = new MockHttpServletRequest();
         request.setRemoteAddr("192.0.2.1");
         request.addHeader("X-Forwarded-Proto", "https");

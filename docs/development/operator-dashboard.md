@@ -2,14 +2,17 @@
 
 [Issue #38](https://github.com/stevdrey/pr-review-orchestrator/issues/38) adds a browser view under [ADR 0015](../adr/0015-operator-dashboard.md). The route is disabled by default. It has no controls to run providers, edit policy, approve, merge or resolve findings.
 
+When [owner controls](owner-controls.md) are separately enabled, each PR links to a private page that requires its own owner credential. Viewer grants retain read-only access.
+
 ## Enable for a private deployment
 
-1. Apply Flyway V37 with the migration owner. Keep the runtime login separate from the database owner and provisioning administrator. Browser users need no database access.
+1. Apply Flyway migrations through V38 with the migration owner. The dashboard reads the `owner_inline_dispositions` view to display finding status even when owner controls are disabled. Keep the runtime login separate from the database owner and provisioning administrator. Browser users need no database access.
 2. Configure the [deployment allowlist and active membership](../github/app-setup.md) for each exact pair. The service needs its usual membership read and row-lock privileges and read access to PR state, transitions, review requests, cycles, findings, evidence sources and snapshots, and general feedback dispositions. For explicit grants, add these privileges to the existing runtime role, replacing `orchestrator_runtime` with its actual name.
 
    ```sql
    GRANT SELECT, UPDATE (viewer_role) ON dashboard_viewer_grants TO orchestrator_runtime;
    GRANT SELECT ON operator_provider_usage, operator_review_alerts TO orchestrator_runtime;
+   GRANT SELECT ON owner_inline_dispositions TO orchestrator_runtime;
    ```
 
    PostgreSQL requires update privilege on at least one column for `FOR SHARE`. The only permitted value of `viewer_role` is `VIEWER`. Keep the other columns, inserts and deletes under administrator control. Keep the deployment-wide [SQL observer](review-observability.md) separate.
@@ -52,7 +55,7 @@ UPDATE dashboard_viewer_grants SET revoked_at = clock_timestamp()
 WHERE token_sha256 = :'digest' AND revoked_at IS NULL;
 ```
 
-The deployment administrator owns grant issuance, revocation and cleanup. There is no automatic synchronization with GitHub permissions. For rollback, disable the switch, restart, revoke outstanding grants and retain V37. The change leaves existing state and accounting intact.
+The deployment administrator owns grant issuance, revocation and cleanup. There is no automatic synchronization with GitHub permissions. To disable the dashboard, set `orchestrator.dashboard.enabled=false`, restart and revoke outstanding viewer grants. Retain the schema through V38 and the owner action journal. Existing review state and accounting remain intact.
 
 ## Read the dashboard
 
@@ -65,6 +68,10 @@ The deployment administrator owns grant issuance, revocation and cleanup. There 
 A disabled route returns 404. Invalid or unauthorized credentials and unavailable scopes share a 401 response. Invalid filters return 400 and cleartext network requests return 403. A failed snapshot returns 503 without partial data. Retry once with a fresh grant and check the service's database connectivity and access rights if failures persist.
 
 ## Verification
+
+### Dashboard grants with owner controls disabled (PR #97)
+
+With one tracked PR and a restricted runtime login on disposable PostgreSQL 17.11, the packaged dashboard returned HTTP 503 on V37 and on V38 without `SELECT` on `owner_inline_dispositions`. After applying the grants above, the same request returned HTTP 200 and displayed the PR head. The login still had no read access to `owner_actions` or `owner_grants`.
 
 ### Active accounting holds (PR #96, F01)
 

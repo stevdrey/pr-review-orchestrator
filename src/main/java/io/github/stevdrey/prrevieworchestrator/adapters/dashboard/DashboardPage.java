@@ -11,13 +11,13 @@ import org.springframework.web.util.HtmlUtils;
 
 /** Server-rendered, script-free page. All links contain only validated numeric IDs and cursors. */
 final class DashboardPage {
-    private static final DateTimeFormatter TIME = DateTimeFormatter.ofPattern("dd MMM yyyy · HH:mm:ss 'UTC'",
+    static final DateTimeFormatter TIME = DateTimeFormatter.ofPattern("dd MMM yyyy · HH:mm:ss 'UTC'",
             Locale.ENGLISH).withZone(ZoneOffset.UTC);
 
-    String render(Snapshot page, Integer before, String nonce, String css) {
+    String render(Snapshot page, Integer before, String nonce, String css, boolean ownerEnabled) {
         var selected = page.selected();
         var usage = page.usage();
-        var reviews = page.reviews().stream().map(this::review).collect(Collectors.joining());
+        var reviews = page.reviews().stream().map(pr -> review(pr, ownerEnabled ? selected : null)).collect(Collectors.joining());
         var alerts = page.alerts().stream().map(this::alert).collect(Collectors.joining());
         String base = link(selected);
         String refresh = base + (before == null ? "" : "&amp;before=" + before);
@@ -85,14 +85,17 @@ final class DashboardPage {
         return "?installation=" + scope.installationId() + "&amp;repository=" + scope.repositoryId();
     }
 
-    private String review(Review pr) {
+    private String review(Review pr, RepositoryScope ownerScope) {
+        String controls = ownerScope == null ? "" : "<a class=\"refresh\" href=\"/operator/owner/"
+                + ownerScope.installationId() + "/" + ownerScope.repositoryId() + "/" + pr.number()
+                + "\">Owner controls →</a>";
         return String.format(Locale.ENGLISH, """
-                <article><div class="title"><strong>#%d</strong>%s%s%s</div>
+                <article><div class="title"><strong>#%d</strong>%s%s%s%s</div>
                 <div class="sha">Head <code>%s</code></div>
                 <div class="facts"><span>Requests on SHA <b>%d</b></span><span>Measured USD <b>%s</b></span>
                 <span>Budget used · USD <b>%s</b></span></div>%s</article>
                 """, pr.number(), badge("", pr.state()), badge("CI · ", pr.ci()),
-                pr.intervention() == null ? "" : badge("", pr.intervention()), escape(pr.head()), pr.requests(),
+                pr.intervention() == null ? "" : badge("", pr.intervention()), controls, escape(pr.head()), pr.requests(),
                 usd(pr.usage().measuredMicros()), usd(pr.usage().chargedMicros()), findings(pr));
     }
 

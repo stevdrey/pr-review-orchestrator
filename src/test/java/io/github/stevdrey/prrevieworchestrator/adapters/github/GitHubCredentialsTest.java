@@ -132,6 +132,43 @@ class GitHubCredentialsTest {
     }
 
     @Test
+    void ownerHeadReadUsesOneReadOnlyTokenAndRejectsMismatchedOrMalformedPulls() throws Exception {
+        response = json.writeValueAsString(Map.of("token", TOKEN, "expires_at", NOW.plusSeconds(3600).toString(),
+                "repositories", List.of(Map.of("id", 1001, "full_name", "owner/repository")),
+                "permissions", GitHubReadOperation.PULL_REQUESTS.permissions()));
+        var pull = Map.<String, Object>of("number", 7, "state", "open", "draft", false, "locked", false,
+                "head", Map.of("sha", "a".repeat(40)), "base", Map.of("repo", Map.of("id", 1001)));
+        var body = new AtomicReference<>(json.writeValueAsBytes(pull));
+        server.createContext("/repos/owner/repository/pulls/7", exchange -> {
+            if (!"GET".equals(exchange.getRequestMethod())
+                    || !("Bearer " + TOKEN).equals(exchange.getRequestHeaders().getFirst("Authorization"))) {
+                exchange.sendResponseHeaders(403, -1);
+                exchange.close();
+                return;
+            }
+            byte[] bytes = body.get();
+            exchange.sendResponseHeaders(200, bytes.length);
+            try (var out = exchange.getResponseBody()) { out.write(bytes); }
+        });
+        var reader = new GitHubPullRequestHead(tokens, URI.create("http://127.0.0.1:" + server.getAddress().getPort()));
+        var pr = new PullRequestId(SCOPE, 7);
+        var observed = reader.current(pr);
+        assertEquals(pr, observed.pr());
+        assertEquals("a".repeat(40), observed.sha());
+        assertTrue(observed.open());
+        assertFalse(observed.draft());
+        assertEquals(json.valueToTree(GitHubReadOperation.PULL_REQUESTS.permissions()), json.readTree(requestBody).path("permissions"));
+        for (var invalid : Map.of("base", Map.of("repo", Map.of("id", 1002)), "number", 8,
+                "head", Map.of("sha", "short"), "draft", "false", "locked", true).entrySet()) {
+            var changed = new java.util.HashMap<>(pull);
+            changed.put(invalid.getKey(), invalid.getValue());
+            body.set(json.writeValueAsBytes(changed));
+            assertThrows(RuntimeException.class, () -> reader.current(pr));
+        }
+        assertEquals(6, revocations.get());
+    }
+
+    @Test
     void atomicKeyReplacementIsUsedOnNextIssuanceWithoutCaching() throws Exception {
         tokens.issue(SCOPE, GitHubReadOperation.PULL_REQUESTS);
         verifyJwt(requestAuthorization.substring(7), key);

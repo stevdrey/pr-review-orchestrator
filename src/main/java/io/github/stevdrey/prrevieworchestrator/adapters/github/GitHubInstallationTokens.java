@@ -79,6 +79,10 @@ public final class GitHubInstallationTokens {
         return issue(scope, GitHubReadOperation.CONTENTS.permissions(), true);
     }
 
+    InstallationToken issueNamedPullRequestsRead(RepositoryScope scope) {
+        return issue(scope, GitHubReadOperation.PULL_REQUESTS.permissions(), true);
+    }
+
     private InstallationToken issue(RepositoryScope scope, Map<String, String> requested, boolean requireRepositoryName) {
         authorization.requireAuthorized(scope);
         String token = null;

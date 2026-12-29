@@ -52,6 +52,8 @@ Issue #37 adds [auto-fix abuse and concurrency tests](architecture/testing-strat
 
 Issue #38 adds a [read-only operator web dashboard](development/operator-dashboard.md). Short-lived viewer grants limit installation and repository filters, current PR state, retained findings, daily metered usage and alerts to approved pairs. The route defaults to disabled.
 
+Issue #39 adds [private owner controls](development/owner-controls.md) for PR pauses, single-use resume approvals, finding decisions and a repository emergency stop. Each command checks the current SHA and PR version and records its actor, reason and outcome. The route requires separate activation and owner grants.
+
 Issue #71 requires a [patched Java 27 runtime](security/java-runtime.md) for Gradle, the packaged service and operator commands. CI pins the Zulu build and verifies PostgreSQL test execution.
 
 | Phase | Priority | Outcome | Exit condition |

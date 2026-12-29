@@ -59,7 +59,7 @@ java -jar build/libs/pr-review-orchestrator-0.1.0-SNAPSHOT.jar \
   propose-fix "$approved_head" "$archive_sha256" "$source_tar" "$new_patch_path"
 ```
 
-An active installation, allowlisted repository, matching database operator, matching local head, and absence of repository or PR holds are required. The result file is created with mode 0600 and must be a new path. Read the patch as untrusted data and verify the live PR head again before using the proposal. An audit result of `PROPOSED` attests to accepted bytes. The launcher checks the permit after settlement and again before opening the output file. If the permit is absent at either check, the command reports `DISABLED` and withholds the file. Settlement remains durable and the SHA stays consumed. Artifact I/O may also fail after the database accepts a proposal.
+An active installation, allowlisted repository, matching database operator, matching local head, and absence of repository holds, [owner stops](owner-controls.md) or PR holds are required. The result file is created with mode 0600 and must be a new path. Read the patch as untrusted data and verify the live PR head again before using the proposal. An audit result of `PROPOSED` attests to accepted bytes. The launcher checks the permit after settlement and again before opening the output file. If the permit is absent at either check, the command reports `DISABLED` and withholds the file. Settlement remains durable and the SHA stays consumed. Artifact I/O may also fail after the database accepts a proposal.
 
 ## Budgets, kill switch and recovery
 

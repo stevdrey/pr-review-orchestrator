@@ -264,6 +264,9 @@ class DatabaseIntegrationTest {
             assertTrue(admin.queryForObject("SELECT recover_fix_worker_attempt(?)", Boolean.class, nextId));
             assertFalse(admin.queryForObject("SELECT recover_fix_worker_attempt(?)", Boolean.class, nextId));
             assertFalse(store.reserve(UUID.randomUUID(), next));
+            jdbc.update(OWNER_SWITCH, 303, 3003, 3, HEAD, "STOP_REVIEWS");
+            assertFalse(store.reserve(thirdId, third), "owner emergency stop");
+            jdbc.update(OWNER_SWITCH, 303, 3003, 3, HEAD, "RESTORE_REVIEWS");
             assertTrue(store.reserve(thirdId, third));
             assertEquals(Status.PROPOSED, store.finish(thirdId, third, Status.PROPOSED, digest));
             assertEquals(digest, jdbc.queryForObject("SELECT patch_sha256 FROM fix_worker_attempts WHERE attempt_id = ?",
@@ -281,6 +284,8 @@ class DatabaseIntegrationTest {
         } finally {
             jdbc.update("DELETE FROM fix_worker_attempts WHERE installation_id = 303");
             jdbc.update("DELETE FROM fix_worker_operators WHERE installation_id = 303");
+            jdbc.update("DELETE FROM owner_actions WHERE installation_id = 303");
+            jdbc.update("DELETE FROM owner_grants WHERE installation_id = 303");
             jdbc.update("DELETE FROM pr_review_states WHERE installation_id = 303");
             jdbc.update("DELETE FROM installation_repositories WHERE installation_id = 303");
             jdbc.update("DELETE FROM installations WHERE installation_id = 303");
@@ -782,6 +787,10 @@ class DatabaseIntegrationTest {
                 .timeout(Duration.ofSeconds(10)).GET().build();
         try (var client = HttpClient.newHttpClient()) {
             assertEquals(404, client.send(request, HttpResponse.BodyHandlers.discarding()).statusCode());
+            var owner = HttpRequest.newBuilder(URI.create("http://localhost:" + port + "/operator/owner/101/1001/39"));
+            assertEquals(404, client.send(owner.GET().build(), HttpResponse.BodyHandlers.discarding()).statusCode());
+            assertEquals(404, client.send(owner.POST(HttpRequest.BodyPublishers.noBody()).build(),
+                    HttpResponse.BodyHandlers.discarding()).statusCode());
         }
     }
 
@@ -1144,6 +1153,10 @@ class DatabaseIntegrationTest {
         assertEquals(1, count("""
                 SELECT count(*) FROM operator_review_alerts WHERE alert = 'ORPHANED_REVIEW' AND pr_number = 7
                 """));
+        execute(OWNER_SWITCH, 101, 1001, 7, HEAD, "STOP_REVIEWS");
+        assertEquals(0, orphanAlertCount(), "owner emergency stop");
+        execute(OWNER_SWITCH, 101, 1001, 7, HEAD, "RESTORE_REVIEWS");
+        assertEquals(1, orphanAlertCount());
 
         appendAlertPolicy(2, "DEEP", new String[0], 6);
         assertEquals(0, orphanAlertCount(), "no provider");
@@ -1215,6 +1228,19 @@ class DatabaseIntegrationTest {
         appendAlertPolicy(2, "BASELINE", new String[] {"fixture-provider"}, 0);
         assertEquals(1, orphanAlertCount(), "lowering the cap to zero does not settle an already attempted review");
     }
+
+    private static final String OWNER_SWITCH = """
+            WITH g AS (
+                INSERT INTO owner_grants (token_sha256, actor_id, installation_id, repository_id, expires_at)
+                SELECT encode(sha256(convert_to(gen_random_uuid()::text, 'UTF8')), 'hex'), 17, ?, ?,
+                    clock_timestamp() + interval '10 minutes'
+                RETURNING *
+            )
+            INSERT INTO owner_actions (command_id, grant_id, actor_id, installation_id, repository_id, pr_number,
+                head_sha, head_version, action, reason, target_id, outcome)
+            SELECT gen_random_uuid(), id, actor_id, installation_id, repository_id, ?, ?, 0, ?, 'Fixture',
+                gen_random_uuid(), 'APPLIED' FROM g
+            """;
 
     private void trackOverdueReview(String sha) throws SQLException {
         execute("UPDATE installation_repositories SET enabled = true WHERE installation_id = 101 AND repository_id = 1001");

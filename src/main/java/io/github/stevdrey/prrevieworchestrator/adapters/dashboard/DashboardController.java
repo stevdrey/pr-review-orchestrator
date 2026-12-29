@@ -1,15 +1,15 @@
 package io.github.stevdrey.prrevieworchestrator.adapters.dashboard;
 
+import static io.github.stevdrey.prrevieworchestrator.adapters.dashboard.OperatorHttp.response;
+
 import io.github.stevdrey.prrevieworchestrator.domain.AuthorizationDenied;
-import io.github.stevdrey.prrevieworchestrator.domain.Sha256;
 import io.github.stevdrey.prrevieworchestrator.ports.OperatorDashboard;
 import jakarta.servlet.http.HttpServletRequest;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
-import java.util.Base64;
 import java.util.Set;
 import java.util.UUID;
-import java.util.regex.Pattern;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.http.ResponseEntity;
@@ -19,33 +19,26 @@ import org.springframework.web.bind.annotation.RestController;
 @RestController
 @ConditionalOnProperty(prefix = "orchestrator.dashboard", name = "enabled", havingValue = "true")
 public class DashboardController {
-    private static final Pattern CREDENTIAL = Pattern.compile("([1-9][0-9]{0,18}):([0-9a-f]{64})");
     private static final Set<String> FILTERS = Set.of("installation", "repository", "before");
     private final OperatorDashboard dashboard;
     private final String css;
+    private final boolean ownerEnabled;
 
-    public DashboardController(OperatorDashboard dashboard) throws IOException {
+    public DashboardController(OperatorDashboard dashboard,
+            @Value("${orchestrator.owner.enabled:false}") boolean ownerEnabled) throws IOException {
         this.dashboard = dashboard;
+        this.ownerEnabled = ownerEnabled;
         this.css = new ClassPathResource("dashboard.css").getContentAsString(StandardCharsets.UTF_8);
     }
 
     @GetMapping("/operator/dashboard/")
     public ResponseEntity<String> view(HttpServletRequest request) {
         // Never challenge for browser credentials over a cleartext network connection.
-        if (!request.isSecure() && !isLoopback(request.getRemoteAddr())) return response(403).build();
-        long actor;
-        String digest;
+        if (!OperatorHttp.protectedConnection(request)) return response(403).build();
+        OperatorHttp.Credential credentials;
         try {
-            var headers = request.getHeaders("Authorization");
-            String value = headers.hasMoreElements() ? headers.nextElement() : "";
-            if (headers.hasMoreElements() || value.length() > 128 || !value.regionMatches(true, 0, "Basic ", 0, 6))
-                throw new AuthorizationDenied();
-            var match = CREDENTIAL.matcher(new String(Base64.getDecoder().decode(value.substring(6)),
-                    StandardCharsets.US_ASCII));
-            if (!match.matches()) throw new AuthorizationDenied();
-            actor = Long.parseLong(match.group(1));
-            digest = Sha256.hex(match.group(2).getBytes(StandardCharsets.US_ASCII));
-        } catch (AuthorizationDenied | IllegalArgumentException invalid) {
+            credentials = OperatorHttp.credential(request);
+        } catch (AuthorizationDenied invalid) {
             return challenge();
         }
 
@@ -65,21 +58,17 @@ public class DashboardController {
         }
 
         try {
-            var snapshot = dashboard.read(actor, digest, installation, repository, before);
+            var snapshot = dashboard.read(credentials.actor(), credentials.digest(), installation, repository, before);
             var nonce = UUID.randomUUID().toString();
             return response(200).header("Content-Type", "text/html;charset=UTF-8")
                     .header("Content-Security-Policy", "default-src 'none'; style-src 'nonce-" + nonce
                             + "'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
-                    .body(new DashboardPage().render(snapshot, before, nonce, css));
+                    .body(new DashboardPage().render(snapshot, before, nonce, css, ownerEnabled));
         } catch (AuthorizationDenied denied) {
             return challenge();
         } catch (RuntimeException unavailable) {
             return response(503).build();
         }
-    }
-
-    private boolean isLoopback(String address) {
-        return "127.0.0.1".equals(address) || "::1".equals(address) || "0:0:0:0:0:0:0:1".equals(address);
     }
 
     private Long filter(HttpServletRequest request, String name) {
@@ -91,11 +80,5 @@ public class DashboardController {
 
     private ResponseEntity<String> challenge() {
         return response(401).header("WWW-Authenticate", "Basic realm=\"Review dashboard\"").build();
-    }
-
-    private ResponseEntity.BodyBuilder response(int status) {
-        return ResponseEntity.status(status).header("Cache-Control", "private, no-store")
-                .header("Referrer-Policy", "no-referrer").header("X-Content-Type-Options", "nosniff")
-                .header("Cross-Origin-Resource-Policy", "same-origin").header("X-Frame-Options", "DENY");
     }
 }

@@ -585,6 +585,33 @@ class FeedbackLoopSandboxIntegrationTest {
     }
 
     @Test
+    void pausedPrParksItsPlannedReviewAndSendsItOnceAfterResume() throws Exception {
+        planCorrectiveReview();
+        step(PAUSE, OPEN);
+        var dispatch = plannedDispatch(new FixtureBudget(1));
+        assertFalse(dispatch.processCommand());
+        assertEquals(Map.of("status", "PENDING", "attempts", 0),
+                jdbc.queryForMap("SELECT status, attempts FROM outbox_commands"));
+        step(RESUME, OPEN);
+        assertTrue(dispatch.processCommand());
+        assertFalse(dispatch.processCommand());
+        assertEquals("SUCCEEDED", jdbc.queryForObject("SELECT status FROM outbox_commands", String.class));
+        assertThat(github.comments()).hasSize(1);
+        assertEquals(REVIEWING, current().state());
+    }
+
+    @Test
+    void pausedPrStillCancelsAPlannedReviewForAnEarlierHead() throws Exception {
+        planCorrectiveReview();
+        step(PAUSE, OPEN);
+        advance(repository.followUpSha);
+        assertEquals(PAUSED, current().state());
+        assertTrue(plannedDispatch(new FixtureBudget(1)).processCommand());
+        assertEquals("CANCELLED", jdbc.queryForObject("SELECT status FROM outbox_commands", String.class));
+        assertThat(github.comments()).isEmpty();
+    }
+
+    @Test
     void plannedDispatchChecksRemoteHeadAndNeverReusesAnUnsentPermit() throws Exception {
         planCorrectiveReview();
         github.push(repository.followUpSha); // GitHub is already ahead of the local journal.

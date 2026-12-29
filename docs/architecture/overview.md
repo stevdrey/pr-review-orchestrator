@@ -34,6 +34,7 @@ flowchart TB
 - `adapters/mcp`: opt-in [MCP tools](../development/mcp-tools.md) for scoped inspection and local pause.
 - `worker`: async dispatcher and an [opt-in offline fix runner](../development/fix-worker.md) with [scoped database operator and recovery roles](../adr/0013-fix-worker-database-roles.md). The [CI repair command](../development/ci-repair.md) uses the runner's isolation for baseline reproduction, patch generation and independent verification.
 - `adapters/dashboard`: private, opt-in [operator dashboard](../development/operator-dashboard.md). The `OperatorDashboard` port returns an authorized PostgreSQL snapshot under [ADR 0015](../adr/0015-operator-dashboard.md).
+- `OwnerControls` coordinates a separate [owner console](../development/owner-controls.md) through `OwnerControlStore` and `PullRequestHead`. [ADR 0016](../adr/0016-owner-controls.md) binds approvals and dispositions to a PR version and fences the repository emergency stop with the existing policy lock.
 - `observability`: trace, structured audit metadata, provider latency/cost metrics.
 
 ## Consistency and idempotency

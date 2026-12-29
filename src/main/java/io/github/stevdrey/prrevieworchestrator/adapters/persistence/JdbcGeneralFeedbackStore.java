@@ -69,10 +69,11 @@ public class JdbcGeneralFeedbackStore implements GeneralFeedbackStore {
     static final String EFFECTIVE_INLINE_FINDING_CTES = """
             inline_findings AS (
                 SELECT f.id, f.source_kind, f.severity, f.thread_resolved,
-                    f.stable_finding_id, f.status, f.verified_at, f.round_observed_at AS at_round,
+                    f.stable_finding_id, coalesce(d.status, f.status) AS status, f.verified_at, f.round_observed_at AS at_round,
                     latest.captured_at AS linked_at, s.body_sha256, s.source_updated_at, s.feedback,
-                    f.status IN ('OPEN', 'ACKNOWLEDGED') AS pending
+                    coalesce(d.status, f.status) IN ('OPEN', 'ACKNOWLEDGED') AS pending
                 FROM findings f JOIN review_cycles c ON c.id = f.review_cycle_id
+                LEFT JOIN owner_inline_dispositions d ON d.id = f.id
                 LEFT JOIN review_evidence_snapshots latest ON latest.id = f.evidence_snapshot_id
                 LEFT JOIN review_evidence_sources s ON s.snapshot_id = f.evidence_snapshot_id AND s.source_id = f.source_id
                 WHERE c.installation_id = ? AND c.repository_id = ? AND c.pr_number = ?
@@ -193,13 +194,14 @@ public class JdbcGeneralFeedbackStore implements GeneralFeedbackStore {
                     PostgresDeadlines.apply(jdbc, DEADLINE);
                     authorize.run();
                     PostgresLocks.lockPr(jdbc, pr);
-                    return persist(pr, command);
+                    return disposeLocked(pr, command);
                 } catch (RuntimeException failure) { throw sanitized(failure); }
             }));
         } catch (RuntimeException failure) { throw sanitized(failure); }
     }
 
-    private boolean persist(PullRequestId pr, Disposition c) {
+    /** Joins the caller's authorized PR transaction, including its owner action journal. */
+    boolean disposeLocked(PullRequestId pr, Disposition c) {
         var previous = jdbc.queryForList("SELECT * FROM general_feedback_dispositions WHERE id = ?", c.id());
         if (!previous.isEmpty()) {
             var p = previous.getFirst();
