@@ -13,6 +13,8 @@ import io.github.stevdrey.prrevieworchestrator.domain.RepositoryReviewPolicy.Qui
 import io.github.stevdrey.prrevieworchestrator.domain.RepositoryScope;
 import java.time.ZoneId;
 import io.github.stevdrey.prrevieworchestrator.domain.ReviewOutcome.Stage;
+import io.github.stevdrey.prrevieworchestrator.domain.ReviewTransition;
+import io.github.stevdrey.prrevieworchestrator.domain.ReviewTransition.Action;
 import io.github.stevdrey.prrevieworchestrator.ports.*;
 import io.github.stevdrey.prrevieworchestrator.ports.RepositoryPolicyStore.Change;
 import java.time.Duration;
@@ -167,6 +169,47 @@ class DurableDispatchIntegrationTest {
         assertEquals(1, count("outbox_commands", "status = 'PENDING'"));
         assertTrue(dispatcher().processCommand());
         assertEquals(1, gateway.writes.get());
+    }
+
+    @ParameterizedTest(name = "local head caught up = {0}, remote matches queued SHA = {1}")
+    @CsvSource({"true, true", "true, false", "false, true", "false, false"})
+    void pausedPrParksGenericReviewUntilRemoteReconciliationAfterResume(boolean localCaughtUp, boolean remoteMatches) {
+        var pr = new PullRequestId(FIRST, INTENT.prNumber());
+        var lifecycle = new ReviewLifecycle(new JdbcReviewStateStore(jdbc, new DataSourceTransactionManager(dataSource)),
+                authorization);
+        var gates = new ReviewTransition.Gates(true, false, false, false, false, ReviewTransition.Ci.UNKNOWN);
+        var initial = lifecycle.create(pr, HEAD);
+        var ready = lifecycle.apply(pr, new ReviewTransition(UUID.randomUUID(), initial.version(), HEAD,
+                Action.MARK_READY, null, gates));
+        var queued = new Intent(pr.number(), NEXT, INTENT.stage(), INTENT.provider(), INTENT.type());
+        var dispatch = dispatcher(event -> List.of(queued));
+        event(FIRST, NEXT);
+        assertTrue(dispatch.processEvent());
+        var paused = lifecycle.apply(pr, new ReviewTransition(UUID.randomUUID(), ready.version(), HEAD,
+                Action.PAUSE, null, gates));
+        gateway.head = remoteMatches ? NEXT : HEAD;
+
+        boolean claimed = dispatch.processCommand();
+        assertEquals(Map.of("status", "PENDING", "attempts", 0), jdbc.queryForMap("""
+                SELECT status, attempts FROM outbox_commands WHERE command_key = ? AND planned_head_epoch IS NULL
+                """, queued.key(FIRST)));
+        assertFalse(claimed);
+        assertEquals(0, gateway.reads.get());
+        assertEquals(0, gateway.writes.get());
+
+        if (localCaughtUp) {
+            paused = lifecycle.apply(pr, new ReviewTransition(UUID.randomUUID(), paused.version(), HEAD,
+                    Action.UPDATE_HEAD, NEXT, gates));
+        }
+        lifecycle.apply(pr, new ReviewTransition(UUID.randomUUID(), paused.version(), paused.headSha(),
+                Action.RESUME, null, gates));
+        assertTrue(dispatch.processCommand());
+        assertFalse(dispatch.processCommand());
+        assertEquals(1, gateway.reads.get());
+        assertEquals(remoteMatches ? 1 : 0, gateway.writes.get());
+        assertEquals(remoteMatches ? Set.of(queued.key(FIRST)) : Set.of(), gateway.applied);
+        assertEquals(Map.of("status", remoteMatches ? "SUCCEEDED" : "CANCELLED", "attempts", 1),
+                jdbc.queryForMap("SELECT status, attempts FROM outbox_commands WHERE command_key = ?", queued.key(FIRST)));
     }
 
     RepositoryPolicyOperator operator() {

@@ -53,7 +53,7 @@ Verify the installation, repository, PR, local head and version. Expand a contro
 
 | Control | Effect |
 | --- | --- |
-| Pause PR | Saves the current review stage. Remains paused across pushes. A queued review for the current head stays parked until resume. |
+| Pause PR | Saves the current review stage and remains paused across pushes. Pending generic reviews wait for resume even if the local head lags behind GitHub. Planned reviews wait while their SHA matches the local head. |
 | Approve resume | Permits one local resume for up to five minutes or until grant expiry, whichever comes first. Only the same owner grant, PR, SHA and version can use it. |
 | Revoke approval | Cancels the unused approval. A new approval requires a new decision. |
 | Resume PR | Consumes the approval and restores the saved stage using the [lifecycle guards](review-state-machine.md). Restoring readiness rechecks CI and findings. Request counts, spending and receipts remain intact. |
@@ -65,7 +65,9 @@ Every command checks the current local SHA and version under the PR lock. Pause,
 
 The findings list pages through ten unambiguous normalized identities at a time. Verify the UUIDs against authorized evidence before acting. Ambiguous or legacy rows require reconciliation. [General feedback](general-feedback.md) keeps the existing audited revision rules. An inline decision survives unchanged evidence reads. It expires when the comment's body, update time or feedback classification changes, or the PR enters a new head visit, even on a return to the same SHA. The independent verifier retains its own evidence.
 
-The emergency stop shares the repository policy lock with sends. A bounded in-flight call may finish before the stop commits. A stop or release can wait up to 100 seconds, and the page stays readable meanwhile. Allow for that wait in proxy timeouts. If a response is lost, retry the original form. Work on the PR used to submit the stop, and new sends in the repository, can time out and retry during the wait. Check the audit entry before relying on the stop. A repair that finishes during a stop settles as `STALE`. The stop does not terminate containers, stop notifications or stop domain event delivery. Use the [worker kill switch](fix-worker.md#budgets-kill-switch-and-recovery) for running repairs. Lifecycle changes still enqueue the usual events and eligible author notifications. No owner action can change budgets, dispatch a provider, approve on GitHub or merge.
+The emergency stop shares the repository policy lock with sends. A bounded in-flight call may finish before the stop commits. A stop or release can wait up to 100 seconds, and the page stays readable meanwhile. Allow for that wait in proxy timeouts. If a response is lost, retry the original form. Work on the PR used to submit the stop, and new sends in the repository, can time out and retry during the wait. Check the audit entry before relying on the stop.
+
+If an emergency stop is active at settlement, a repair submitted as `PROPOSED` is recorded as `STALE`. Other outcomes, including `NO_PATCH` and `TIMED_OUT`, retain their reported status. The stop does not terminate containers, stop notifications or stop domain event delivery. Use the [worker kill switch](fix-worker.md#budgets-kill-switch-and-recovery) for running repairs. Lifecycle changes still enqueue the usual events and eligible author notifications. No owner action can change budgets, dispatch a provider, approve on GitHub or merge.
 
 ## Audit and recovery
 
@@ -95,6 +97,8 @@ To disable the console, revoke grants, set `orchestrator.owner.enabled=false` an
 
 ## Verification
 
+### Initial implementation (`b9f3925`)
+
 ```sh
 ./gradlew --offline test --tests '*Owner*Test' --tests '*RepositoryPolicyIntegrationTest.owner*' --tests '*GitHubCredentialsTest.ownerHead*' bootJar
 ```
@@ -106,3 +110,7 @@ The packaged JAR migrated a disposable database and then ran with a restricted r
 A second Chrome run used the compiled application with a synthetic `PullRequestHead` bean, one general finding and the restricted runtime login. It exercised all eight controls in nine submissions, including a second approval after revocation. PostgreSQL recorded nine applied actions. The PR returned to `REVIEWING` at version 2 and the repository stop was released. The 390 and 1300 pixel layouts fit without horizontal scrolling. Live GitHub access, production TLS, proxy configuration, account ownership synchronization, provider entitlement, billing and dispatch were outside these tests.
 
 On 2026-12-28, `./gradlew --offline clean build` completed in 9 minutes 5 seconds. Gradle reported 938 passing tests, zero failures or errors and four opt-in skips covering three Podman cases and one packaged CI repair canary. `python3 -B ops/ci/verify_database.py` confirmed all 30 required PostgreSQL tests.
+
+### Owner stop, pause and dismissal fixes (`0a75522`)
+
+The local `./gradlew --offline clean build` reports recorded 945 tests, with 941 passing, four opt-in skips and zero failures or errors. `python3 -B ops/ci/verify_database.py` confirmed all 30 required PostgreSQL tests. [Java CI](https://github.com/stevdrey/pr-review-orchestrator/actions/runs/52250784981) passed on the PR test merge `04c935f`, including the PostgreSQL verification step. The Chrome checks were not repeated for this revision.
