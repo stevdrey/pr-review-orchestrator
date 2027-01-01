@@ -929,9 +929,25 @@ class DatabaseIntegrationTest {
         assertJdbcState("23505", () -> recovered.update(event, UUID.randomUUID().toString(), HEAD, "c".repeat(64)));
     }
 
+    @Test
+    void recoveryDatabaseUrlPreservesHostAndQuery() {
+        assertEquals("jdbc:postgresql://testdocker:5432/drill_source?loggerLevel=OFF&ApplicationName=/test",
+                recoveryDatabaseUrl("jdbc:postgresql://testdocker:5432/test?loggerLevel=OFF&ApplicationName=/test",
+                        "drill_source"));
+        assertEquals("jdbc:postgresql://[::1]:5432/drill_restored",
+                recoveryDatabaseUrl("jdbc:postgresql://[::1]:5432/test", "drill_restored"));
+    }
+
+    private String recoveryDatabaseUrl(String jdbcUrl, String name) {
+        int queryStart = jdbcUrl.indexOf('?');
+        int pathEnd = queryStart < 0 ? jdbcUrl.length() : queryStart;
+        int databaseStart = jdbcUrl.lastIndexOf('/', pathEnd) + 1;
+        return jdbcUrl.substring(0, databaseStart) + name + jdbcUrl.substring(pathEnd);
+    }
+
     private DataSource recoveryDatabase(String name) throws Exception {
         postgresCommand("createdb", "-U", POSTGRES.getUsername(), "--template=template0", name);
-        String url = POSTGRES.getJdbcUrl().replace("/" + POSTGRES.getDatabaseName(), "/" + name);
+        String url = recoveryDatabaseUrl(POSTGRES.getJdbcUrl(), name);
         return new DriverManagerDataSource(url, POSTGRES.getUsername(), POSTGRES.getPassword());
     }
 
