@@ -54,6 +54,8 @@ Issue #38 adds a [read-only operator web dashboard](development/operator-dashboa
 
 Issue #39 adds [private owner controls](development/owner-controls.md) for PR pauses, single-use resume approvals, finding decisions and a repository emergency stop. Each command checks the current SHA and PR version and records its actor, reason and outcome. The route requires separate activation and owner grants.
 
+[Issue #40](https://github.com/stevdrey/pr-review-orchestrator/issues/40) adds [operator runbooks](operations/README.md) for deployment, credential rotation, backup and rollback, provider outages and data retention. [Recovery drills](operations/verification.md) cover PostgreSQL restore, simulated token revocation and poison events. Staging and production qualification remain open.
+
 Issue #71 requires a [patched Java 27 runtime](security/java-runtime.md) for Gradle, the packaged service and operator commands. CI pins the Zulu build and verifies PostgreSQL test execution.
 
 | Phase | Priority | Outcome | Exit condition |
