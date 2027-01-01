@@ -5,6 +5,7 @@ import static io.github.stevdrey.prrevieworchestrator.domain.ReviewRequestFailur
 import io.github.stevdrey.prrevieworchestrator.domain.DeepReview;
 import io.github.stevdrey.prrevieworchestrator.domain.ReviewGuidance;
 import io.github.stevdrey.prrevieworchestrator.domain.ReviewRequestFailure;
+import io.github.stevdrey.prrevieworchestrator.domain.ReviewSkill;
 import io.github.stevdrey.prrevieworchestrator.ports.ReviewGuidanceSource;
 import io.github.stevdrey.prrevieworchestrator.ports.ReviewGuidanceSource.Snapshot;
 import java.nio.charset.StandardCharsets;
@@ -25,7 +26,6 @@ public final class RepositoryReviewGuidance {
     private static final int MAX_CANDIDATES = 32;
     private static final int MAX_RULES = 32;
     private static final int MAX_EXCERPT_BYTES = 4_096;
-    private static final Pattern SKILL = Pattern.compile("[a-z0-9]+(?:-[a-z0-9]+)*");
     private static final Pattern ADR = Pattern.compile("docs/adr/[0-9]{4}-[a-z0-9-]+\\.md");
     private static final String STATUS_LABEL = "\\*\\*Status(?::\\*\\*|\\*\\*:?)";
     private static final Pattern STATUS = Pattern.compile(STATUS_LABEL);
@@ -88,7 +88,7 @@ public final class RepositoryReviewGuidance {
                 if (!rule.isObject() || rule.size() != 2 || !skill.isString() || !prefix.isString()) throw unsupported();
                 String name = skill.asString();
                 String scope = prefix.asString();
-                if (name.length() > 64 || !SKILL.matcher(name).matches() || !(scope.isEmpty() || safePath(scope))) {
+                if (!ReviewSkill.isValidId(name) || !(scope.isEmpty() || safePath(scope))) {
                     throw unsupported();
                 }
                 if (changed.stream().anyMatch(path -> scope.isEmpty() || path.equals(scope) || path.startsWith(scope + "/"))) {

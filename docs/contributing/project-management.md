@@ -1,6 +1,6 @@
 # GitHub project management
 
-The roadmap names **eight EPICs**. Each EPIC is a GitHub issue titled `[EPIC N][P0|P1|P2] ...`; implementation issues have concise action-oriented titles. Prefer **native sub-issue links** when available; otherwise EPIC checklist links (`- [ ] #123`) provide traceable parent/child relationships.
+The [roadmap](../ROADMAP.md) lists the EPICs. Each EPIC is a GitHub issue titled `[EPIC N][P0|P1|P2] ...`. Implementation issues have concise action-oriented titles. Prefer **native sub-issue links** when available. Otherwise EPIC checklist links (`- [ ] #123`) provide traceable parent/child relationships.
 
 ## Labels
 
@@ -20,7 +20,7 @@ Use existing GitHub default labels `enhancement`, `bug` and `documentation` wher
 ## Priority and ordering
 
 - **P0:** verified GitHub events and bounded Codex review feedback loop.
-- **P1:** MCP/Dot bridge, policy dashboard, billable deep reviews.
+- **P1** covers the MCP/Dot bridge, policy dashboard, billable deep reviews and dynamic review skills.
 - **P2:** auto-fix and operations UI.
 
 For EPIC/checklist references, keep links to this repository so downstream integrations can identify exact issue numbers. Milestones or native issue type may be added later; do not conflate an `epic` label with a native organization issue type.
