@@ -4,6 +4,7 @@ import static io.github.stevdrey.prrevieworchestrator.TestSchema.LATEST_MIGRATIO
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -898,11 +899,39 @@ class DatabaseIntegrationTest {
                     TIMESTAMPTZ '2026-01-02 12:00:00+00', DATE '2026-01-02', 100, 200, 100, 200, 'UNKNOWN')
                 """, HEAD);
 
+        jdbc.update("INSERT INTO installations (installation_id, account_id, status) VALUES (202, 2, 'SUSPENDED')");
+        jdbc.update("""
+                INSERT INTO pr_event_subscriptions (id, installation_id, repository_id, callback_sha256, revoked_at)
+                VALUES (gen_random_uuid(), 101, 1001, ?, NULL), (gen_random_uuid(), 101, 1001, ?, now())
+                """, "e".repeat(64), "f".repeat(64));
+        jdbc.update("""
+                INSERT INTO repository_review_policy_operators (installation_id, repository_id, database_role, actor_id)
+                VALUES (101, 1001, session_user, 1)
+                """);
+        jdbc.update("""
+                INSERT INTO repository_review_policy_versions (installation_id, repository_id, version, stages, providers,
+                    require_passing_ci, iteration_cap, held, changed_by, change_kind)
+                VALUES (101, 1001, 1, '{}', '{}', true, 0, true, 1, 'PAUSE')
+                """);
+        jdbc.update("""
+                INSERT INTO sandbox_codex_budget_limits (scope_key, usage_unit, capacity, reserved)
+                VALUES ('drill', 'review', 5, 2)
+                """);
+        jdbc.update("""
+                INSERT INTO sandbox_codex_budget_reservations (request_key, usage_unit, units)
+                SELECT request_key, 'review', 2 FROM review_requests
+                """);
+
         POSTGRES.copyFileToContainer(MountableFile.forHostPath("docs/operations/recovery-check.sql"),
                 "/tmp/recovery-check.sql");
         String before = recoverySummary("drill_source");
         assertTrue(before.lines().anyMatch("owner_stops|1"::equals));
         assertTrue(before.lines().anyMatch("2026-01-02|1|100|200|1"::equals));
+        for (String line : List.of("active_installations|1", "suspended_installations|1", "revoked_installations|0",
+                "held_repositories|1", "unrevoked_subscriptions|1", "sandbox_limits|review|1|5|2",
+                "sandbox_reservations|review|1||2")) {
+            assertTrue(before.lines().anyMatch(line::equals), line);
+        }
         String archive = "/tmp/drill.dump";
         postgresCommand("pg_dump", "-U", POSTGRES.getUsername(), "--format=custom", "--file", archive, "drill_source");
         var target = recoveryDatabase("drill_restored");
@@ -927,6 +956,26 @@ class DatabaseIntegrationTest {
                 """, String.class, delivery, HEAD));
         assertJdbcState("23505", () -> recovered.update(event, delivery, HEAD, "d".repeat(64)));
         assertJdbcState("23505", () -> recovered.update(event, UUID.randomUUID().toString(), HEAD, "c".repeat(64)));
+
+        // Each lost or changed control leaves the row totals intact and must still fail the comparison.
+        String summary = recoverySummary("drill_restored");
+        for (String change : List.of(
+                "UPDATE installations SET status = 'ACTIVE' WHERE installation_id = 202",
+                "UPDATE pr_event_subscriptions SET revoked_at = now() WHERE revoked_at IS NULL",
+                "UPDATE sandbox_codex_budget_limits SET reserved = 0",
+                "UPDATE sandbox_codex_budget_reservations SET units = 1")) {
+            assertEquals(1, recovered.update(change), change);
+            String changed = recoverySummary("drill_restored");
+            assertNotEquals(summary, changed, change);
+            summary = changed;
+        }
+        // A resumed policy must clear the hold even though the paused version stays in the history.
+        recovered.update("""
+                INSERT INTO repository_review_policy_versions (installation_id, repository_id, version, stages, providers,
+                    require_passing_ci, iteration_cap, held, changed_by, change_kind)
+                VALUES (101, 1001, 2, '{}', '{}', true, 0, false, 1, 'RESUME')
+                """);
+        assertTrue(recoverySummary("drill_restored").lines().anyMatch("held_repositories|0"::equals));
     }
 
     @Test
