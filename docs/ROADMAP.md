@@ -56,6 +56,8 @@ Issue #39 adds [private owner controls](development/owner-controls.md) for PR pa
 
 [Issue #40](https://github.com/stevdrey/pr-review-orchestrator/issues/40) adds [operator runbooks](operations/README.md) for deployment, credential rotation, backup and rollback, provider outages and data retention. [Recovery drills](operations/verification.md) cover PostgreSQL restore, simulated token revocation and poison events. Staging and production qualification remain open.
 
+[Issue #55](https://github.com/stevdrey/pr-review-orchestrator/issues/55) defines the [review skill registry and exact version resolution](development/review-skills.md) under [ADR 0017](adr/0017-versioned-review-skills.md). The model shares the ID rules from #34. Native attachment and execution remain disabled.
+
 Issue #71 requires a [patched Java 27 runtime](security/java-runtime.md) for Gradle, the packaged service and operator commands. CI pins the Zulu build and verifies PostgreSQL test execution.
 
 | Phase | Priority | Outcome | Exit condition |
@@ -68,8 +70,9 @@ Issue #71 requires a [patched Java 27 runtime](security/java-runtime.md) for Gra
 | [EPIC 6](https://github.com/stevdrey/pr-review-orchestrator/issues/6) — Deep review providers | P1 | Strong-model OpenAI review, optional Claude review, reusable skills | Validated prompts, normalized findings, error/fallback handling |
 | [EPIC 7](https://github.com/stevdrey/pr-review-orchestrator/issues/7) — Sandboxed auto-fix | P2 | CI diagnosis, isolated workers, patches/tests, approval gates | No unreviewed privileges or runaway repair loops |
 | [EPIC 8](https://github.com/stevdrey/pr-review-orchestrator/issues/8) — Operator UI & operations | P2 | Admin console, alerts, deployment, audit and retention controls | Maintainable, inspectable service with documented runbooks |
+| [EPIC 9](https://github.com/stevdrey/pr-review-orchestrator/issues/53) — Dynamic review skills | P1 | Trusted discovery, policy selection and provider-specific attachment | Reproducible versions, isolated execution and audited outcomes across supported runtimes |
 
-**Priority vocabulary:** P0 must-have MVP, P1 next increment, P2 later. Dependencies: 1 → 2 → 3; 4–6 build on 1–3; 7 requires 2, 3, 5; 8 can evolve incrementally.
+**Priority vocabulary** uses P0 for the MVP, P1 for the next increment and P2 for later work. Phases 1–3 run in sequence. Phases 4–6 build on them. Phase 7 requires 2, 3 and 5. Phase 8 can evolve incrementally. Phase 9 builds on 2, 5 and 6.
 
 ## MVP vertical slice (first release candidate)
 

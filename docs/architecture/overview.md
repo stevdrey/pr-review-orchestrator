@@ -31,6 +31,7 @@ flowchart TB
 - `adapters/github`: signed webhook controller, GitHub App auth, REST/GraphQL clients, review/thread correlation.
 - `adapters/persistence`: PostgreSQL, Flyway, transactional inbox/outbox.
 - `adapters/ai`: optional OpenAI and Claude review decision adapters.
+- [Versioned review skills](../development/review-skills.md) use the `SkillRegistry` and `SkillCapabilityProbe` ports. The domain resolves a pinned revision for a review and runtime under [ADR 0017](../adr/0017-versioned-review-skills.md). Discovery and provider adapters remain pending.
 - `adapters/mcp`: opt-in [MCP tools](../development/mcp-tools.md) for scoped inspection and local pause.
 - `worker`: async dispatcher and an [opt-in offline fix runner](../development/fix-worker.md) with [scoped database operator and recovery roles](../adr/0013-fix-worker-database-roles.md). The [CI repair command](../development/ci-repair.md) uses the runner's isolation for baseline reproduction, patch generation and independent verification.
 - `adapters/dashboard`: private, opt-in [operator dashboard](../development/operator-dashboard.md). The `OperatorDashboard` port returns an authorized PostgreSQL snapshot under [ADR 0015](../adr/0015-operator-dashboard.md).
